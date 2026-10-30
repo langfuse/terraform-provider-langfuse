@@ -20,15 +20,25 @@ var _ resource.ResourceWithImportState = &organizationResource{}
 
 // Langfuse deletes an organization's projects asynchronously, so an organization
 // delete issued right after its projects are removed can transiently fail until
-// that background cleanup completes. Delete polls with these settings; they are
-// package variables so tests can shrink them.
-var (
-	organizationDeleteTimeout      = 5 * time.Minute
-	organizationDeletePollInterval = 5 * time.Second
+// that background cleanup completes. Delete polls with these defaults.
+const (
+	defaultOrganizationDeleteTimeout      = 5 * time.Minute
+	defaultOrganizationDeletePollInterval = 5 * time.Second
+)
+
+// The API answers both "projects still active" and "projects soft-deleted but not
+// yet cleaned up" with the same error; only the message tells them apart, and only
+// the latter resolves by waiting.
+const (
+	organizationHasProjectsError         = "Cannot delete organization with existing projects"
+	organizationProjectsPendingDeleteMsg = "Deletion of your projects is still being processed"
 )
 
 func NewOrganizationResource() resource.Resource {
-	return &organizationResource{}
+	return &organizationResource{
+		deleteTimeout:      defaultOrganizationDeleteTimeout,
+		deletePollInterval: defaultOrganizationDeletePollInterval,
+	}
 }
 
 type organizationResourceModel struct {
@@ -39,6 +49,9 @@ type organizationResourceModel struct {
 
 type organizationResource struct {
 	AdminClient langfuse.AdminClient
+
+	deleteTimeout      time.Duration
+	deletePollInterval time.Duration
 }
 
 func (r *organizationResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -221,11 +234,11 @@ func (r *organizationResource) Delete(ctx context.Context, req resource.DeleteRe
 	}
 
 	// Langfuse removes an organization's projects asynchronously, so the delete can
-	// transiently fail with "Cannot delete organization with existing projects" while
-	// that background cleanup is still in flight. Poll-retry until it succeeds instead
-	// of swallowing the error and dropping the resource from state, which would leave
-	// the organization orphaned in a persistent (non-ephemeral) Langfuse instance.
-	deadline := time.Now().Add(organizationDeleteTimeout)
+	// transiently fail while that background cleanup is still in flight. Poll-retry
+	// until it succeeds instead of swallowing the error and dropping the resource from
+	// state, which would leave the organization orphaned in a persistent
+	// (non-ephemeral) Langfuse instance.
+	deadline := time.Now().Add(r.deleteTimeout)
 	for {
 		err := r.AdminClient.DeleteOrganization(ctx, data.ID.ValueString())
 		if err == nil {
@@ -233,7 +246,8 @@ func (r *organizationResource) Delete(ctx context.Context, req resource.DeleteRe
 			return
 		}
 
-		if !strings.Contains(err.Error(), "Cannot delete organization with existing projects") {
+		if !strings.Contains(err.Error(), organizationHasProjectsError) ||
+			!strings.Contains(err.Error(), organizationProjectsPendingDeleteMsg) {
 			resp.Diagnostics.AddError("Error deleting organization", err.Error())
 			return
 		}
@@ -241,7 +255,7 @@ func (r *organizationResource) Delete(ctx context.Context, req resource.DeleteRe
 		if time.Now().After(deadline) {
 			resp.Diagnostics.AddError(
 				"Error deleting organization",
-				"timed out after "+organizationDeleteTimeout.String()+" waiting for the organization's "+
+				"timed out after "+r.deleteTimeout.String()+" waiting for the organization's "+
 					"projects to finish deleting so the organization could be removed. Last error: "+err.Error(),
 			)
 			return
@@ -251,7 +265,7 @@ func (r *organizationResource) Delete(ctx context.Context, req resource.DeleteRe
 		case <-ctx.Done():
 			resp.Diagnostics.AddError("Error deleting organization", ctx.Err().Error())
 			return
-		case <-time.After(organizationDeletePollInterval):
+		case <-time.After(r.deletePollInterval):
 		}
 	}
 }
