@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	resschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/langfuse/terraform-provider-langfuse/internal/langfuse"
@@ -478,8 +480,9 @@ func TestEvaluationRuleResource_ValidateConfig(t *testing.T) {
 				return withFilter(f)
 			}(),
 		},
-		"categoryOptions with key and values": {model: withFilter(filterModel("categoryOptions", "metadata", "tier", "any of", "", []string{"gold"}))},
-		"datetime filter":                     {model: withFilter(filterModel("datetime", "startTime", "", ">", "2026-01-01T00:00:00Z", nil))},
+		"stringObject with key":        {model: withFilter(filterModel("stringObject", "metadata", "tier", "=", "gold", nil))},
+		"environment as stringOptions": {model: withFilter(filterModel("stringOptions", "environment", "", "any of", "", []string{"production"}))},
+		"arrayOptions filter":          {model: withFilter(filterModel("arrayOptions", "tags", "", "all of", "", []string{"a"}))},
 	}
 
 	for name, tc := range cases {
@@ -496,6 +499,54 @@ func TestEvaluationRuleResource_ValidateConfig(t *testing.T) {
 			r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: configFromModel(t, s, tc.model)}, &resp)
 			if resp.Diagnostics.HasError() != tc.wantError {
 				t.Errorf("wantError=%v, got diagnostics: %v", tc.wantError, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// The public API accepts no column for these filter types, so the schema must
+// keep rejecting them at plan time.
+func TestEvaluationRuleResource_FilterTypeValidator(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	_, _, s := setupEvaluationRuleResource(t, ctrl)
+	filter, ok := s.Attributes["filter"].(resschema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("filter is not a list nested attribute: %T", s.Attributes["filter"])
+	}
+	typeAttr, ok := filter.NestedObject.Attributes["type"].(resschema.StringAttribute)
+	if !ok || len(typeAttr.Validators) == 0 {
+		t.Fatalf("filter type has no validators: %T", filter.NestedObject.Attributes["type"])
+	}
+
+	tests := map[string]bool{
+		"string":          true,
+		"number":          true,
+		"stringOptions":   true,
+		"arrayOptions":    true,
+		"stringObject":    true,
+		"boolean":         true,
+		"null":            true,
+		"datetime":        false,
+		"categoryOptions": false,
+		"numberObject":    false,
+	}
+	for filterType, wantValid := range tests {
+		t.Run(filterType, func(t *testing.T) {
+			t.Parallel()
+
+			var resp validator.StringResponse
+			for _, v := range typeAttr.Validators {
+				v.ValidateString(context.Background(), validator.StringRequest{
+					Path:        path.Root("filter").AtListIndex(0).AtName("type"),
+					ConfigValue: types.StringValue(filterType),
+				}, &resp)
+			}
+			if got := !resp.Diagnostics.HasError(); got != wantValid {
+				t.Errorf("filter type %q: valid = %t, want %t (%v)", filterType, got, wantValid, resp.Diagnostics)
 			}
 		})
 	}

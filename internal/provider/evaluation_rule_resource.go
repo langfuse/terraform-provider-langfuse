@@ -79,31 +79,31 @@ var evaluatorAssignmentAttrTypes = map[string]attr.Type{
 
 var evaluatorAssignmentObjectType = types.ObjectType{AttrTypes: evaluatorAssignmentAttrTypes}
 
-// Filter type discriminators accepted by the API, grouped by the shape of value they take.
+// Filter type discriminators accepted by the API, grouped by the shape of
+// value they take. The API accepts exactly one type per column, and no column
+// uses the remaining FilterCondition types (datetime, categoryOptions,
+// numberObject), so those are not offered.
 const (
-	filterTypeDatetime        = "datetime"
-	filterTypeString          = "string"
-	filterTypeNumber          = "number"
-	filterTypeStringOptions   = "stringOptions"
-	filterTypeCategoryOptions = "categoryOptions"
-	filterTypeArrayOptions    = "arrayOptions"
-	filterTypeStringObject    = "stringObject"
-	filterTypeNumberObject    = "numberObject"
-	filterTypeBoolean         = "boolean"
-	filterTypeNull            = "null"
+	filterTypeString        = "string"
+	filterTypeNumber        = "number"
+	filterTypeStringOptions = "stringOptions"
+	filterTypeArrayOptions  = "arrayOptions"
+	filterTypeStringObject  = "stringObject"
+	filterTypeBoolean       = "boolean"
+	filterTypeNull          = "null"
 )
 
 var ruleFilterTypes = []string{
-	filterTypeDatetime, filterTypeString, filterTypeNumber, filterTypeStringOptions, filterTypeCategoryOptions,
-	filterTypeArrayOptions, filterTypeStringObject, filterTypeNumberObject, filterTypeBoolean, filterTypeNull,
+	filterTypeString, filterTypeNumber, filterTypeStringOptions, filterTypeArrayOptions,
+	filterTypeStringObject, filterTypeBoolean, filterTypeNull,
 }
 
 func filterTypeUsesValues(t string) bool {
-	return t == filterTypeStringOptions || t == filterTypeCategoryOptions || t == filterTypeArrayOptions
+	return t == filterTypeStringOptions || t == filterTypeArrayOptions
 }
 
 func filterTypeRequiresKey(t string) bool {
-	return t == filterTypeStringObject || t == filterTypeNumberObject || t == filterTypeCategoryOptions
+	return t == filterTypeStringObject
 }
 
 func (r *evaluationRuleResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -169,12 +169,12 @@ func (r *evaluationRuleResource) Schema(ctx context.Context, req resource.Schema
 			},
 			"filter": schema.ListNestedAttribute{
 				Optional:    true,
-				Description: "Conditions used to select observations. Omit to match every incoming observation. Scalar conditions use `value`; option conditions (`stringOptions`, `arrayOptions`, `categoryOptions`) use `values`.",
+				Description: "Conditions used to select observations. Omit to match every incoming observation. Scalar conditions use `value`; option conditions (`stringOptions`, `arrayOptions`) use `values`.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"type": schema.StringAttribute{
 							Required:    true,
-							Description: "Filter type. Valid values: `datetime`, `string`, `number`, `stringOptions`, `categoryOptions`, `arrayOptions`, `stringObject`, `numberObject`, `boolean`, `null`.",
+							Description: "Filter type. Valid values: `string`, `number`, `stringOptions`, `arrayOptions`, `stringObject`, `boolean`, `null`. Each column accepts exactly one type, see `column`.",
 							Validators: []validator.String{
 								stringvalidator.OneOf(ruleFilterTypes...),
 							},
@@ -182,7 +182,7 @@ func (r *evaluationRuleResource) Schema(ctx context.Context, req resource.Schema
 						"column": schema.StringAttribute{
 							Required: true,
 							Description: "Observation column to filter on. The API accepts a fixed set of column/type pairs, for example " +
-								"`type`, `name`, `level`, `traceName`, `experimentId`, `datasetId` (dataset ID, not name) with `stringOptions`; " +
+								"`type`, `name`, `environment`, `level`, `traceName`, `experimentId`, `datasetId` (dataset ID, not name) with `stringOptions`; " +
 								"`version`, `release`, `statusMessage`, `providedModelName`, `promptName`, `userId`, `sessionId`, `experimentName` with `string`; " +
 								"`promptVersion`, `toolCalls` with `number`; `tags`, `calledToolNames` with `arrayOptions`; `metadata` with `stringObject`; " +
 								"`isRootObservation`, `isExperimentItemRootSpan` with `boolean`; `parentObservationId` with `null`. " +
@@ -190,7 +190,7 @@ func (r *evaluationRuleResource) Schema(ctx context.Context, req resource.Schema
 						},
 						"key": schema.StringAttribute{
 							Optional:    true,
-							Description: "Key inside an object-valued column. Required for `stringObject`, `numberObject` and `categoryOptions`.",
+							Description: "Key inside an object-valued column. Required for `stringObject`; not used for other types.",
 						},
 						"operator": schema.StringAttribute{
 							Required:    true,
@@ -198,12 +198,12 @@ func (r *evaluationRuleResource) Schema(ctx context.Context, req resource.Schema
 						},
 						"value": schema.StringAttribute{
 							Optional:    true,
-							Description: "Scalar comparison value as a string. Numbers (`number`, `numberObject`) and booleans (`boolean`) are parsed from this string. Datetimes are RFC 3339. Not used for option types or `null`.",
+							Description: "Scalar comparison value as a string. Numbers (`number`) and booleans (`boolean`) are parsed from this string. Not used for option types or `null`.",
 						},
 						"values": schema.ListAttribute{
 							Optional:    true,
 							ElementType: types.StringType,
-							Description: "Option values for `stringOptions`, `arrayOptions` and `categoryOptions`. Not used for other types.",
+							Description: "Option values for `stringOptions` and `arrayOptions`. Not used for other types.",
 							Validators: []validator.List{
 								listvalidator.SizeAtLeast(1),
 							},
@@ -588,7 +588,7 @@ func ruleFilterToAPI(ctx context.Context, f ruleFilterModel) (langfuse.Evaluatio
 	raw := f.Value.ValueString()
 
 	switch filterType {
-	case filterTypeNumber, filterTypeNumberObject:
+	case filterTypeNumber:
 		n, err := strconv.ParseFloat(raw, 64)
 		if err != nil {
 			return apiFilter, fmt.Errorf("filter type %q requires a numeric \"value\", got %q", filterType, raw)

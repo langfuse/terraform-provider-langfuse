@@ -96,7 +96,7 @@ resource "langfuse_evaluation_rule" "experiment_draft" {
 ### Optional
 
 - `evaluator_assignments` (Attributes List) Evaluators attached to this rule. Required (at least one) when `enabled` is `true`; a disabled rule may omit it as a draft. (see [below for nested schema](#nestedatt--evaluator_assignments))
-- `filter` (Attributes List) Conditions used to select observations. Omit to match every incoming observation. Scalar conditions use `value`; option conditions (`stringOptions`, `arrayOptions`, `categoryOptions`) use `values`. (see [below for nested schema](#nestedatt--filter))
+- `filter` (Attributes List) Conditions used to select observations. Omit to match every incoming observation. Scalar conditions use `value`; option conditions (`stringOptions`, `arrayOptions`) use `values`. (see [below for nested schema](#nestedatt--filter))
 - `sampling` (Number) Fraction of matching observations to evaluate, between `0` and `1`. Defaults to `1`, which evaluates every match.
 
 ### Read-Only
@@ -133,15 +133,15 @@ Optional:
 
 Required:
 
-- `column` (String) Observation column to filter on. The API accepts a fixed set of column/type pairs, for example `type`, `name`, `level`, `traceName`, `experimentId`, `datasetId` (dataset ID, not name) with `stringOptions`; `version`, `release`, `statusMessage`, `providedModelName`, `promptName`, `userId`, `sessionId`, `experimentName` with `string`; `promptVersion`, `toolCalls` with `number`; `tags`, `calledToolNames` with `arrayOptions`; `metadata` with `stringObject`; `isRootObservation`, `isExperimentItemRootSpan` with `boolean`; `parentObservationId` with `null`. An `isExperimentItemRootSpan` = `true` filter marks the rule as an experiment rule: it must be the last filter and the only one on that column.
+- `column` (String) Observation column to filter on. The API accepts a fixed set of column/type pairs, for example `type`, `name`, `environment`, `level`, `traceName`, `experimentId`, `datasetId` (dataset ID, not name) with `stringOptions`; `version`, `release`, `statusMessage`, `providedModelName`, `promptName`, `userId`, `sessionId`, `experimentName` with `string`; `promptVersion`, `toolCalls` with `number`; `tags`, `calledToolNames` with `arrayOptions`; `metadata` with `stringObject`; `isRootObservation`, `isExperimentItemRootSpan` with `boolean`; `parentObservationId` with `null`. An `isExperimentItemRootSpan` = `true` filter marks the rule as an experiment rule: it must be the last filter and the only one on that column.
 - `operator` (String) Comparison operator, for example `=`, `contains`, `>`, `any of`, `none of`, `all of`, `<>`, `is null`, `is not null`. Valid operators depend on `type`.
-- `type` (String) Filter type. Valid values: `datetime`, `string`, `number`, `stringOptions`, `categoryOptions`, `arrayOptions`, `stringObject`, `numberObject`, `boolean`, `null`.
+- `type` (String) Filter type. Valid values: `string`, `number`, `stringOptions`, `arrayOptions`, `stringObject`, `boolean`, `null`. Each column accepts exactly one type, see `column`.
 
 Optional:
 
-- `key` (String) Key inside an object-valued column. Required for `stringObject`, `numberObject` and `categoryOptions`.
-- `value` (String) Scalar comparison value as a string. Numbers (`number`, `numberObject`) and booleans (`boolean`) are parsed from this string. Datetimes are RFC 3339. Not used for option types or `null`.
-- `values` (List of String) Option values for `stringOptions`, `arrayOptions` and `categoryOptions`. Not used for other types.
+- `key` (String) Key inside an object-valued column. Required for `stringObject`; not used for other types.
+- `value` (String) Scalar comparison value as a string. Numbers (`number`) and booleans (`boolean`) are parsed from this string. Not used for option types or `null`.
+- `values` (List of String) Option values for `stringOptions` and `arrayOptions`. Not used for other types.
 
 ## Import
 
