@@ -249,6 +249,93 @@ resource "langfuse_evaluation_rule" "experiment" {
 `, name, first, second)
 }
 
+// Changing type recreates the evaluator. With create_before_destroy the rule
+// that references it moves to the new evaluator before the old one is deleted,
+// so the rule stays enabled throughout. The plan check pins the order: without
+// the lifecycle block the apply still succeeds, but the old evaluator is
+// deleted first.
+func TestAccLangfuseEvaluatorTypeChangeCreateBeforeDestroy(t *testing.T) {
+	if os.Getenv("TF_ACC") != "1" {
+		t.Skip("TF_ACC not set - skipping acceptance test")
+	}
+
+	testAccEvaluatorsPreCheck(t)
+
+	name := fmt.Sprintf("acc-cbd-%d", rand.Intn(1000000))
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckLangfuseResourcesDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccCreateBeforeDestroyConfig(name, false),
+				Check:  resource.TestCheckResourceAttr("langfuse_evaluation_rule.uses_swapped", "enabled", "true"),
+			},
+			{
+				Config: testAccCreateBeforeDestroyConfig(name, true),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("langfuse_evaluator.swapped", plancheck.ResourceActionCreateBeforeDestroy),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("langfuse_evaluator.swapped", "type", "llm_as_judge"),
+					resource.TestCheckResourceAttr("langfuse_evaluation_rule.uses_swapped", "enabled", "true"),
+					resource.TestCheckResourceAttrPair("langfuse_evaluation_rule.uses_swapped", "evaluator_assignments.0.evaluator_id", "langfuse_evaluator.swapped", "id"),
+				),
+			},
+		},
+	})
+}
+
+func testAccCreateBeforeDestroyConfig(name string, judge bool) string {
+	definition := `
+  type                 = "code"
+  source_code_language = "TYPESCRIPT"
+  source_code          = "function evaluate(ctx: EvaluationContext): EvaluationResult {\n  return { scores: [{ name: \"always_pass\", value: true, dataType: \"BOOLEAN\" }] };\n}\n"
+`
+	if judge {
+		definition = `
+  type = "llm_as_judge"
+
+  prompt = [
+    { role = "user", content = "Is {{output}} polite? Answer true or false." },
+  ]
+
+  variable_mapping = [
+    { variable = "output", source = "output" },
+  ]
+
+  output_definition = {
+    data_type = "BOOLEAN"
+  }
+`
+	}
+	return testAccEvaluatorsProviderBlock() + fmt.Sprintf(`
+resource "langfuse_evaluator" "swapped" {
+  project_public_key = local.project_public_key
+  project_secret_key = local.project_secret_key
+  name               = "%s"
+%s
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "langfuse_evaluation_rule" "uses_swapped" {
+  project_public_key = local.project_public_key
+  project_secret_key = local.project_secret_key
+
+  name    = "%s-rule"
+  enabled = true
+
+  evaluator_assignments = [
+    { evaluator_id = langfuse_evaluator.swapped.id },
+  ]
+}
+`, name, definition, name)
+}
+
 func testAccEvaluatorsPreCheck(t *testing.T) {
 	t.Helper()
 	if v := os.Getenv("LANGFUSE_HOST"); v == "" {
