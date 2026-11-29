@@ -512,3 +512,39 @@ func TestEvaluationRuleResource_ImportState(t *testing.T) {
 		t.Errorf("expected error for malformed import ID")
 	}
 }
+
+func TestEvaluationRuleResource_Create_PreservesUntrimmedName(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	r, client, s := setupEvaluationRuleResource(t, ctrl)
+
+	plan := fullRuleModel(t)
+	plan.Name = types.StringValue(" Production generations\n")
+
+	client.EXPECT().
+		CreateEvaluationRule(ctx, gomock.Any()).
+		DoAndReturn(func(_ context.Context, req *langfuse.EvaluationRuleRequest) (*langfuse.EvaluationRule, error) {
+			rule := ruleAPIResponse(req)
+			rule.Name = "Production generations" // the API trims the name
+			return rule, nil
+		})
+
+	var createResp resource.CreateResponse
+	createResp.State.Schema = s
+	r.Create(ctx, resource.CreateRequest{Plan: planFromModel(t, s, plan)}, &createResp)
+	if createResp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics from Create: %v", createResp.Diagnostics)
+	}
+
+	var model evaluationRuleResourceModel
+	if diags := createResp.State.Get(ctx, &model); diags.HasError() {
+		t.Fatalf("unexpected diagnostics getting state: %v", diags)
+	}
+	if !model.Name.Equal(plan.Name) {
+		t.Errorf("name must stay as configured, got %q", model.Name.ValueString())
+	}
+}

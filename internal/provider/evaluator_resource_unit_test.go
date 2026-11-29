@@ -791,3 +791,98 @@ func TestEvaluatorResource_TypeRequiresReplace(t *testing.T) {
 		t.Errorf("stringSliceToList mismatch: %v", got)
 	}
 }
+
+// The API trims free-text fields. A value that only differs by surrounding
+// whitespace (typically the trailing newline of a heredoc) must stay as
+// configured, otherwise apply fails with an inconsistent result.
+func TestEvaluatorResource_Create_PreservesUntrimmedText(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	r, client, s := setupEvaluatorResource(t, ctrl)
+
+	plan := llmJudgeEvaluatorModel(t)
+	plan.Name = types.StringValue(" Helpfulness ")
+	plan.Description = types.StringValue("Judges helpfulness\n")
+	out, diags := types.ObjectValueFrom(ctx, outputDefinitionAttrTypes, outputDefinitionModel{
+		DataType:                   types.StringValue("CATEGORICAL"),
+		MinValue:                   types.Float64Null(),
+		MaxValue:                   types.Float64Null(),
+		Categories:                 stringSliceToList([]string{"good ", "bad"}),
+		ShouldAllowMultipleMatches: types.BoolValue(false),
+		ScoreReasoningInstructions: types.StringValue("Explain briefly.\n"),
+		ScoreValueInstructions:     types.StringValue("Pick one.\n"),
+	})
+	if diags.HasError() {
+		t.Fatalf("output definition: %v", diags)
+	}
+	plan.OutputDefinition = out
+	plan.Version = types.Int64Unknown()
+	plan.VersionID = types.StringUnknown()
+	plan.Status = types.StringUnknown()
+	plan.Variables = types.ListUnknown(types.StringType)
+
+	client.EXPECT().
+		CreateEvaluator(ctx, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ *langfuse.EvaluatorRequest) (*langfuse.Evaluator, error) {
+			// llmJudgeAPIResponse already carries the trimmed name and description.
+			ev := llmJudgeAPIResponse()
+			reasoning, value := "Explain briefly.", "Pick one."
+			multi := false
+			ev.OutputDefinition = &langfuse.EvaluatorOutputDefinition{
+				DataType:                   "CATEGORICAL",
+				Categories:                 []string{"good", "bad"},
+				ShouldAllowMultipleMatches: &multi,
+				ScoreReasoningInstructions: &reasoning,
+				ScoreValueInstructions:     &value,
+			}
+			return ev, nil
+		})
+
+	var createResp resource.CreateResponse
+	createResp.State.Schema = s
+	r.Create(ctx, resource.CreateRequest{Plan: planFromModel(t, s, plan)}, &createResp)
+	if createResp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics from Create: %v", createResp.Diagnostics)
+	}
+
+	var model evaluatorResourceModel
+	if diags := createResp.State.Get(ctx, &model); diags.HasError() {
+		t.Fatalf("unexpected diagnostics getting state: %v", diags)
+	}
+	if !model.Name.Equal(plan.Name) || !model.Description.Equal(plan.Description) {
+		t.Errorf("name and description must stay as configured, got %q and %q", model.Name.ValueString(), model.Description.ValueString())
+	}
+	if !model.OutputDefinition.Equal(plan.OutputDefinition) {
+		t.Errorf("output definition must stay as configured\nplan:  %v\nstate: %v", plan.OutputDefinition, model.OutputDefinition)
+	}
+}
+
+func TestPreserveUntrimmed(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		api, prior, want types.String
+	}{
+		"trailing newline is kept":         {types.StringValue("a b"), types.StringValue("a b\n"), types.StringValue("a b\n")},
+		"surrounding unicode space kept":   {types.StringValue("a"), types.StringValue("\u00a0a\ufeff"), types.StringValue("\u00a0a\ufeff")},
+		"real change wins":                 {types.StringValue("changed"), types.StringValue("a\n"), types.StringValue("changed")},
+		"inner whitespace is a change":     {types.StringValue("a b"), types.StringValue("a  b"), types.StringValue("a b")},
+		"null prior takes the API value":   {types.StringValue("a"), types.StringNull(), types.StringValue("a")},
+		"unknown prior takes API value":    {types.StringValue("a"), types.StringUnknown(), types.StringValue("a")},
+		"blank prior stored as empty":      {types.StringValue(""), types.StringValue("\n"), types.StringValue("\n")},
+		"blank prior cleared remotely":     {types.StringNull(), types.StringValue("\n"), types.StringNull()},
+		"prior removed remotely goes null": {types.StringNull(), types.StringValue("a"), types.StringNull()},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if got := preserveUntrimmed(tc.api, tc.prior); !got.Equal(tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

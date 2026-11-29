@@ -662,8 +662,8 @@ func mapEvaluatorToState(ctx context.Context, ev *langfuse.Evaluator, prior eval
 		ID:                 types.StringValue(ev.ID),
 		ProjectPublicKey:   prior.ProjectPublicKey,
 		ProjectSecretKey:   prior.ProjectSecretKey,
-		Name:               types.StringValue(ev.Name),
-		Description:        stringPointerToValue(ev.Description),
+		Name:               preserveUntrimmed(types.StringValue(ev.Name), prior.Name),
+		Description:        preserveUntrimmed(stringPointerToValue(ev.Description), prior.Description),
 		Type:               types.StringValue(ev.Type),
 		Prompt:             types.ListNull(promptMessageObjectType),
 		ModelConfig:        types.ObjectNull(modelConfigAttrTypes),
@@ -704,14 +704,20 @@ func mapEvaluatorToState(ctx context.Context, ev *langfuse.Evaluator, prior eval
 		state.VariableMapping = mapping
 
 		if ev.OutputDefinition != nil {
+			// The API trims the instructions and categories too; keep the
+			// configured spelling when that is the only difference.
+			var priorOut outputDefinitionModel
+			if !prior.OutputDefinition.IsNull() && !prior.OutputDefinition.IsUnknown() {
+				diags.Append(prior.OutputDefinition.As(ctx, &priorOut, basetypes.ObjectAsOptions{})...)
+			}
 			out := outputDefinitionModel{
 				DataType:                   types.StringValue(ev.OutputDefinition.DataType),
 				MinValue:                   types.Float64Null(),
 				MaxValue:                   types.Float64Null(),
 				Categories:                 types.ListNull(types.StringType),
 				ShouldAllowMultipleMatches: types.BoolValue(false),
-				ScoreReasoningInstructions: stringPointerToValue(ev.OutputDefinition.ScoreReasoningInstructions),
-				ScoreValueInstructions:     stringPointerToValue(ev.OutputDefinition.ScoreValueInstructions),
+				ScoreReasoningInstructions: preserveUntrimmed(stringPointerToValue(ev.OutputDefinition.ScoreReasoningInstructions), priorOut.ScoreReasoningInstructions),
+				ScoreValueInstructions:     preserveUntrimmed(stringPointerToValue(ev.OutputDefinition.ScoreValueInstructions), priorOut.ScoreValueInstructions),
 			}
 			if ev.OutputDefinition.MinValue != nil {
 				out.MinValue = types.Float64Value(*ev.OutputDefinition.MinValue)
@@ -720,7 +726,20 @@ func mapEvaluatorToState(ctx context.Context, ev *langfuse.Evaluator, prior eval
 				out.MaxValue = types.Float64Value(*ev.OutputDefinition.MaxValue)
 			}
 			if ev.OutputDefinition.Categories != nil {
-				out.Categories = stringSliceToList(ev.OutputDefinition.Categories)
+				categories := ev.OutputDefinition.Categories
+				if !priorOut.Categories.IsNull() && !priorOut.Categories.IsUnknown() {
+					priorCategories, cDiags := stringListToSlice(ctx, priorOut.Categories)
+					diags.Append(cDiags...)
+					if len(priorCategories) == len(categories) {
+						categories = append([]string(nil), categories...)
+						for i, c := range priorCategories {
+							if trimLikeAPI(c) == categories[i] {
+								categories[i] = c
+							}
+						}
+					}
+				}
+				out.Categories = stringSliceToList(categories)
 			}
 			if ev.OutputDefinition.ShouldAllowMultipleMatches != nil {
 				out.ShouldAllowMultipleMatches = types.BoolValue(*ev.OutputDefinition.ShouldAllowMultipleMatches)

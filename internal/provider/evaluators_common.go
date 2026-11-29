@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -128,6 +129,35 @@ func stringPointerToValue(v *string) types.String {
 		return types.StringNull()
 	}
 	return types.StringValue(*v)
+}
+
+// trimLikeAPI mirrors the trimming the API applies to free-text fields
+// (JavaScript's String.prototype.trim, via zod's z.string().trim()).
+func trimLikeAPI(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		switch r {
+		case '\t', '\n', '\v', '\f', '\r', '\u2028', '\u2029', '\ufeff':
+			return true
+		}
+		return unicode.Is(unicode.Zs, r)
+	})
+}
+
+// preserveUntrimmed returns the prior (configured) value when it only differs
+// from the API value by the surrounding whitespace the API trims, for example
+// the trailing newline of a heredoc. Otherwise it returns the API value.
+//
+// A null API value is never treated as a trimmed one: the API stores a
+// whitespace-only value as "" and only returns null once the value is cleared,
+// which has to surface as drift.
+func preserveUntrimmed(api, prior types.String) types.String {
+	if api.IsNull() || prior.IsNull() || prior.IsUnknown() {
+		return api
+	}
+	if trimLikeAPI(prior.ValueString()) == api.ValueString() {
+		return prior
+	}
+	return api
 }
 
 // parseProjectScopedImportID splits an import ID of the form

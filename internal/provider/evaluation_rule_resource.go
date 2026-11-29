@@ -612,7 +612,7 @@ func mapEvaluationRuleToState(ctx context.Context, rule *langfuse.EvaluationRule
 		ID:                   types.StringValue(rule.ID),
 		ProjectPublicKey:     prior.ProjectPublicKey,
 		ProjectSecretKey:     prior.ProjectSecretKey,
-		Name:                 types.StringValue(rule.Name),
+		Name:                 preserveUntrimmed(types.StringValue(rule.Name), prior.Name),
 		Enabled:              types.BoolValue(rule.Enabled),
 		Sampling:             types.Float64Value(rule.Sampling),
 		Filter:               types.ListNull(ruleFilterObjectType),
