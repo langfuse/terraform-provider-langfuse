@@ -1016,3 +1016,33 @@ func TestEvaluatorResource_Update_WarnsWhenPaused(t *testing.T) {
 		t.Errorf("status must be stored as paused, got %q", model.Status.ValueString())
 	}
 }
+
+// The API also returns evaluator types this resource cannot express. Importing
+// one must fail clearly instead of storing state no config can match.
+func TestEvaluatorResource_ImportState_UnsupportedType(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	r, client, s := setupEvaluatorResource(t, ctrl)
+
+	client.EXPECT().
+		GetEvaluator(ctx, "ev-dm").
+		Return(&langfuse.Evaluator{ID: "ev-dm", Name: "Decision", Type: "decision_model", Status: "active", Version: 1, VersionID: "ver-1"}, nil)
+
+	importResp := resource.ImportStateResponse{State: tfsdk.State{Schema: s}}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: "pk-imp:sk-imp:ev-dm"}, &importResp)
+
+	if !importResp.Diagnostics.HasError() {
+		t.Fatalf("expected an error importing a decision_model evaluator")
+	}
+	err := importResp.Diagnostics.Errors()[0]
+	if err.Summary() != "Unsupported evaluator type" || !strings.Contains(err.Detail(), "decision_model") {
+		t.Errorf("unexpected error: %s: %s", err.Summary(), err.Detail())
+	}
+	if strings.Contains(err.Detail(), "sk-imp") {
+		t.Errorf("error must not echo the secret key: %s", err.Detail())
+	}
+}

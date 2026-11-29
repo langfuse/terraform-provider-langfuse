@@ -546,6 +546,18 @@ func (r *evaluatorResource) ImportState(ctx context.Context, req resource.Import
 		return
 	}
 
+	// The API also serves evaluator types this resource cannot express (for
+	// example decision_model). Importing one would store a type no valid
+	// config can match, so the next plan would replace the evaluator.
+	if ev.Type != langfuse.EvaluatorTypeLlmAsJudge && ev.Type != langfuse.EvaluatorTypeCode {
+		resp.Diagnostics.AddError(
+			"Unsupported evaluator type",
+			fmt.Sprintf("Evaluator %q has type %q. langfuse_evaluator only supports %q and %q, so this evaluator cannot be imported.",
+				evaluatorID, ev.Type, langfuse.EvaluatorTypeLlmAsJudge, langfuse.EvaluatorTypeCode),
+		)
+		return
+	}
+
 	prior := evaluatorResourceModel{
 		ProjectPublicKey: types.StringValue(publicKey),
 		ProjectSecretKey: types.StringValue(secretKey),
