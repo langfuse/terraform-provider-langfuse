@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -884,5 +885,134 @@ func TestPreserveUntrimmed(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The API saves an evaluator whose model check failed as paused and still
+// returns success. Create and Update must surface that as a warning.
+func TestEvaluatorResource_Create_WarnsWhenPaused(t *testing.T) {
+	t.Parallel()
+
+	for name, paused := range map[string]bool{"paused": true, "active": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			ctx := context.Background()
+			r, client, s := setupEvaluatorResource(t, ctrl)
+
+			plan := llmJudgeEvaluatorModel(t)
+			plan.Version = types.Int64Unknown()
+			plan.VersionID = types.StringUnknown()
+			plan.Status = types.StringUnknown()
+			plan.Variables = types.ListUnknown(types.StringType)
+
+			ev := llmJudgeAPIResponse()
+			if paused {
+				reason := "DEFAULT_EVAL_MODEL_MISSING"
+				message := "Evaluator paused: no default evaluation model is configured."
+				ev.Status = "paused"
+				ev.PausedReason = &reason
+				ev.PausedMessage = &message
+			}
+			client.EXPECT().CreateEvaluator(ctx, gomock.Any()).Return(ev, nil)
+
+			var createResp resource.CreateResponse
+			createResp.State.Schema = s
+			r.Create(ctx, resource.CreateRequest{Plan: planFromModel(t, s, plan)}, &createResp)
+			if createResp.Diagnostics.HasError() {
+				t.Fatalf("a paused evaluator must not fail the apply: %v", createResp.Diagnostics)
+			}
+
+			warnings := createResp.Diagnostics.Warnings()
+			if !paused {
+				if len(warnings) != 0 {
+					t.Fatalf("unexpected warnings for an active evaluator: %v", warnings)
+				}
+				return
+			}
+			if len(warnings) != 1 {
+				t.Fatalf("expected exactly one warning, got %v", createResp.Diagnostics)
+			}
+			detail := warnings[0].Detail()
+			if !strings.Contains(detail, "DEFAULT_EVAL_MODEL_MISSING") || !strings.Contains(detail, "no default evaluation model is configured") {
+				t.Errorf("warning must carry the paused reason and message, got: %s", detail)
+			}
+
+			var model evaluatorResourceModel
+			if diags := createResp.State.Get(ctx, &model); diags.HasError() {
+				t.Fatalf("unexpected diagnostics getting state: %v", diags)
+			}
+			if model.Status.ValueString() != "paused" {
+				t.Errorf("status must be stored as paused, got %q", model.Status.ValueString())
+			}
+		})
+	}
+}
+
+// A definition update re-runs the model check, so Update can pause an evaluator
+// that was active before.
+func TestEvaluatorResource_Update_WarnsWhenPaused(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	r, client, s := setupEvaluatorResource(t, ctrl)
+
+	state := llmJudgeEvaluatorModel(t)
+	state.ID = types.StringValue("ev-123")
+	state.Version = types.Int64Value(1)
+	state.VersionID = types.StringValue("ver-1")
+	state.Status = types.StringValue("active")
+	state.Variables = stringSliceToList([]string{"input", "output"})
+
+	plan := llmJudgeEvaluatorModel(t)
+	plan.ID = types.StringValue("ev-123")
+	plan.ModelConfig = types.ObjectNull(modelConfigAttrTypes) // switch to the project default model, which is not set
+	plan.Version = types.Int64Unknown()
+	plan.VersionID = types.StringUnknown()
+	plan.Status = types.StringUnknown()
+	plan.Variables = types.ListUnknown(types.StringType)
+
+	client.EXPECT().
+		UpdateEvaluator(ctx, "ev-123", gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ string, _ *langfuse.EvaluatorRequest) (*langfuse.Evaluator, error) {
+			reason := "DEFAULT_EVAL_MODEL_MISSING"
+			message := "Evaluator paused: no default evaluation model is configured."
+			resp := llmJudgeAPIResponse()
+			resp.ModelConfig = nil
+			resp.Version = 2
+			resp.VersionID = "ver-2"
+			resp.Status = "paused"
+			resp.PausedReason = &reason
+			resp.PausedMessage = &message
+			return resp, nil
+		})
+
+	updateResp := resource.UpdateResponse{State: rawFromModel(t, s, state)}
+	r.Update(ctx, resource.UpdateRequest{Plan: planFromModel(t, s, plan), State: rawFromModel(t, s, state)}, &updateResp)
+	if updateResp.Diagnostics.HasError() {
+		t.Fatalf("a paused evaluator must not fail the apply: %v", updateResp.Diagnostics)
+	}
+
+	warnings := updateResp.Diagnostics.Warnings()
+	if len(warnings) != 1 {
+		t.Fatalf("expected exactly one warning, got %v", updateResp.Diagnostics)
+	}
+	detail := warnings[0].Detail()
+	if !strings.Contains(detail, "DEFAULT_EVAL_MODEL_MISSING") || !strings.Contains(detail, "no default evaluation model is configured") {
+		t.Errorf("warning must carry the paused reason and message, got: %s", detail)
+	}
+
+	var model evaluatorResourceModel
+	if diags := updateResp.State.Get(ctx, &model); diags.HasError() {
+		t.Fatalf("unexpected diagnostics getting state: %v", diags)
+	}
+	if model.Status.ValueString() != "paused" {
+		t.Errorf("status must be stored as paused, got %q", model.Status.ValueString())
 	}
 }

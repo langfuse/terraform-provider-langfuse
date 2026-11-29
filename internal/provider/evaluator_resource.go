@@ -434,6 +434,7 @@ func (r *evaluatorResource) Create(ctx context.Context, req resource.CreateReque
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	warnIfEvaluatorPaused(&resp.Diagnostics, ev)
 }
 
 func (r *evaluatorResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -508,6 +509,7 @@ func (r *evaluatorResource) Update(ctx context.Context, req resource.UpdateReque
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
+	warnIfEvaluatorPaused(&resp.Diagnostics, ev)
 }
 
 func (r *evaluatorResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -555,6 +557,28 @@ func (r *evaluatorResource) ImportState(ctx context.Context, req resource.Import
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// evaluatorStatusPaused is the status of an evaluator that Langfuse saved but
+// will not run.
+const evaluatorStatusPaused = "paused"
+
+// warnIfEvaluatorPaused surfaces an evaluator that the API saved as paused.
+// A failed model check (no LLM connection, no default evaluation model, an
+// invalid model) still returns success, so without this the apply looks clean
+// while the evaluator never runs.
+func warnIfEvaluatorPaused(diags *diag.Diagnostics, ev *langfuse.Evaluator) {
+	if ev.Status != evaluatorStatusPaused {
+		return
+	}
+	detail := fmt.Sprintf("Langfuse saved evaluator %q (%s) but paused it, so it will not run until the cause is fixed.", ev.Name, ev.ID)
+	if ev.PausedReason != nil && *ev.PausedReason != "" {
+		detail += "\n\nReason: " + *ev.PausedReason
+	}
+	if ev.PausedMessage != nil && *ev.PausedMessage != "" {
+		detail += "\n\n" + *ev.PausedMessage
+	}
+	diags.AddAttributeWarning(path.Root("status"), "Evaluator is paused", detail)
 }
 
 // evaluatorDefinitionChanged reports whether any attribute that is part of the
