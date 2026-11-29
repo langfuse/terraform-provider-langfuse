@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/float64validator"
@@ -603,6 +604,33 @@ func ruleFilterFromAPI(f langfuse.EvaluationRuleFilter, prior *ruleFilterModel) 
 	return model
 }
 
+// orderAssignmentsLikePrior reorders the assignments returned by the API to
+// follow the order of the prior (planned or stored) evaluator IDs. The API
+// does not guarantee an order: every write recreates all assignments with one
+// timestamp and reads sort by that timestamp alone. Evaluator IDs are unique
+// within a rule, so they identify an assignment. Assignments the prior does
+// not know about keep their API order and come last.
+func orderAssignmentsLikePrior(assignments []langfuse.EvaluatorAssignment, priorIDs []string) []langfuse.EvaluatorAssignment {
+	rank := make(map[string]int, len(priorIDs))
+	for i, id := range priorIDs {
+		if _, seen := rank[id]; !seen {
+			rank[id] = i
+		}
+	}
+	position := func(a langfuse.EvaluatorAssignment) int {
+		if i, ok := rank[a.EvaluatorID]; ok {
+			return i
+		}
+		return len(priorIDs)
+	}
+
+	ordered := append([]langfuse.EvaluatorAssignment(nil), assignments...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return position(ordered[i]) < position(ordered[j])
+	})
+	return ordered
+}
+
 // mapEvaluationRuleToState converts an API rule into resource state. The prior
 // model supplies the project credentials and keeps omitted lists null.
 func mapEvaluationRuleToState(ctx context.Context, rule *langfuse.EvaluationRule, prior evaluationRuleResourceModel) (evaluationRuleResourceModel, diag.Diagnostics) {
@@ -640,8 +668,18 @@ func mapEvaluationRuleToState(ctx context.Context, rule *langfuse.EvaluationRule
 	}
 
 	if len(rule.EvaluatorAssignments) > 0 {
-		assignments := make([]evaluatorAssignmentModel, 0, len(rule.EvaluatorAssignments))
-		for _, a := range rule.EvaluatorAssignments {
+		var priorAssignments []evaluatorAssignmentModel
+		if !prior.EvaluatorAssignments.IsNull() && !prior.EvaluatorAssignments.IsUnknown() {
+			diags.Append(prior.EvaluatorAssignments.ElementsAs(ctx, &priorAssignments, false)...)
+		}
+		priorIDs := make([]string, 0, len(priorAssignments))
+		for _, a := range priorAssignments {
+			priorIDs = append(priorIDs, a.EvaluatorID.ValueString())
+		}
+		apiAssignments := orderAssignmentsLikePrior(rule.EvaluatorAssignments, priorIDs)
+
+		assignments := make([]evaluatorAssignmentModel, 0, len(apiAssignments))
+		for _, a := range apiAssignments {
 			mapping, mDiags := variableMappingsToList(ctx, a.VariableMapping)
 			diags.Append(mDiags...)
 			assignments = append(assignments, evaluatorAssignmentModel{

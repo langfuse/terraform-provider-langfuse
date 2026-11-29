@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -546,5 +547,88 @@ func TestEvaluationRuleResource_Create_PreservesUntrimmedName(t *testing.T) {
 	}
 	if !model.Name.Equal(plan.Name) {
 		t.Errorf("name must stay as configured, got %q", model.Name.ValueString())
+	}
+}
+
+// The API does not guarantee the order of evaluator assignments, so state must
+// follow the planned order whatever order the response uses.
+func TestEvaluationRuleResource_Create_KeepsPlannedAssignmentOrder(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	r, client, s := setupEvaluationRuleResource(t, ctrl)
+
+	plan := fullRuleModel(t)
+
+	client.EXPECT().
+		CreateEvaluationRule(ctx, gomock.Any()).
+		DoAndReturn(func(_ context.Context, req *langfuse.EvaluationRuleRequest) (*langfuse.EvaluationRule, error) {
+			rule := ruleAPIResponse(req)
+			if len(rule.EvaluatorAssignments) != 2 {
+				t.Fatalf("expected 2 assignments in the request, got %d", len(rule.EvaluatorAssignments))
+			}
+			rule.EvaluatorAssignments[0], rule.EvaluatorAssignments[1] = rule.EvaluatorAssignments[1], rule.EvaluatorAssignments[0]
+			return rule, nil
+		})
+
+	var createResp resource.CreateResponse
+	createResp.State.Schema = s
+	r.Create(ctx, resource.CreateRequest{Plan: planFromModel(t, s, plan)}, &createResp)
+	if createResp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics from Create: %v", createResp.Diagnostics)
+	}
+
+	var model evaluationRuleResourceModel
+	if diags := createResp.State.Get(ctx, &model); diags.HasError() {
+		t.Fatalf("unexpected diagnostics getting state: %v", diags)
+	}
+	if !model.EvaluatorAssignments.Equal(plan.EvaluatorAssignments) {
+		t.Errorf("assignments must follow the planned order\nplan:  %v\nstate: %v", plan.EvaluatorAssignments, model.EvaluatorAssignments)
+	}
+}
+
+func TestOrderAssignmentsLikePrior(t *testing.T) {
+	t.Parallel()
+
+	ids := func(assignments []langfuse.EvaluatorAssignment) []string {
+		out := make([]string, 0, len(assignments))
+		for _, a := range assignments {
+			out = append(out, a.EvaluatorID)
+		}
+		return out
+	}
+	api := func(evaluatorIDs ...string) []langfuse.EvaluatorAssignment {
+		out := make([]langfuse.EvaluatorAssignment, 0, len(evaluatorIDs))
+		for _, id := range evaluatorIDs {
+			out = append(out, langfuse.EvaluatorAssignment{EvaluatorID: id})
+		}
+		return out
+	}
+
+	tests := map[string]struct {
+		api   []string
+		prior []string
+		want  []string
+	}{
+		"follows prior order":                    {api: []string{"c", "a", "b"}, prior: []string{"a", "b", "c"}, want: []string{"a", "b", "c"}},
+		"no prior keeps API order":               {api: []string{"c", "a", "b"}, prior: nil, want: []string{"c", "a", "b"}},
+		"unknown assignments come last in order": {api: []string{"y", "b", "x", "a"}, prior: []string{"a", "b"}, want: []string{"a", "b", "y", "x"}},
+		"removed prior entries are skipped":      {api: []string{"c", "a"}, prior: []string{"a", "b", "c"}, want: []string{"a", "c"}},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			input := api(tc.api...)
+			got := ids(orderAssignmentsLikePrior(input, tc.prior))
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+			if fmt.Sprint(ids(input)) != fmt.Sprint(tc.api) {
+				t.Errorf("input must not be reordered in place, got %v", ids(input))
+			}
+		})
 	}
 }
