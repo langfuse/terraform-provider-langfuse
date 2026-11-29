@@ -407,11 +407,38 @@ func TestEvaluationRuleResource_ValidateConfig(t *testing.T) {
 		return m
 	}
 
+	withFilters := func(fs ...ruleFilterModel) evaluationRuleResourceModel {
+		m := fullRuleModel(t)
+		filters, _ := types.ListValueFrom(ctx, ruleFilterObjectType, fs)
+		m.Filter = filters
+		return m
+	}
+	userFilter := filterModel("string", "userId", "", "=", "u", nil)
+	experimentRoot := func(value string) ruleFilterModel {
+		return filterModel("boolean", "isExperimentItemRootSpan", "", "=", value, nil)
+	}
+
 	cases := map[string]struct {
 		model     evaluationRuleResourceModel
 		wantError bool
 	}{
 		"valid": {model: fullRuleModel(t)},
+		// The API moves the experiment marker filter to the end and drops any
+		// other filter on its column, so only that shape is accepted.
+		"experiment marker last":                   {model: withFilters(userFilter, experimentRoot("true"))},
+		"experiment marker alone":                  {model: withFilters(experimentRoot("true"))},
+		"experiment marker not last":               {model: withFilters(experimentRoot("true"), userFilter), wantError: true},
+		"experiment marker not last, spelled TRUE": {model: withFilters(experimentRoot("TRUE"), userFilter), wantError: true},
+		"experiment marker duplicated":             {model: withFilters(userFilter, experimentRoot("true"), experimentRoot("true")), wantError: true},
+		"experiment marker next to a false filter": {model: withFilters(experimentRoot("false"), experimentRoot("true")), wantError: true},
+		"false filter is not a marker":             {model: withFilters(experimentRoot("false"), userFilter)},
+		"experiment marker with unknown value is deferred": {
+			model: func() evaluationRuleResourceModel {
+				f := experimentRoot("true")
+				f.Value = types.StringUnknown()
+				return withFilters(f, userFilter)
+			}(),
+		},
 		"enabled without assignments": {
 			model: func() evaluationRuleResourceModel {
 				m := baseRuleModel()

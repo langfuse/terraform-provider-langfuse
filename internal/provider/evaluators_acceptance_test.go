@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -192,6 +193,60 @@ func TestAccLangfuseEvaluatorModelConfigRemoval(t *testing.T) {
 			},
 		},
 	})
+}
+
+// The API keeps the experiment marker filter (isExperimentItemRootSpan = true)
+// as the last filter. A config in that shape must apply without a diff, and
+// any other placement must be rejected before it reaches the API.
+func TestAccLangfuseEvaluationRuleExperimentFilter(t *testing.T) {
+	if os.Getenv("TF_ACC") != "1" {
+		t.Skip("TF_ACC not set - skipping acceptance test")
+	}
+
+	testAccEvaluatorsPreCheck(t)
+
+	name := fmt.Sprintf("acc-experiment-%d", rand.Intn(1000000))
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckLangfuseResourcesDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config:      testAccExperimentRuleConfig(name, false),
+				ExpectError: regexp.MustCompile(`must be the last entry`),
+			},
+			{
+				Config: testAccExperimentRuleConfig(name, true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("langfuse_evaluation_rule.experiment", "filter.#", "2"),
+					resource.TestCheckResourceAttr("langfuse_evaluation_rule.experiment", "filter.1.column", "isExperimentItemRootSpan"),
+				),
+			},
+		},
+	})
+}
+
+func testAccExperimentRuleConfig(name string, markerLast bool) string {
+	marker := `{ type = "boolean", column = "isExperimentItemRootSpan", operator = "=", value = "true" },`
+	user := `{ type = "string", column = "userId", operator = "=", value = "acceptance-user" },`
+	first, second := marker, user
+	if markerLast {
+		first, second = user, marker
+	}
+	return testAccEvaluatorsProviderBlock() + fmt.Sprintf(`
+resource "langfuse_evaluation_rule" "experiment" {
+  project_public_key = local.project_public_key
+  project_secret_key = local.project_secret_key
+
+  name    = "%s"
+  enabled = false
+
+  filter = [
+    %s
+    %s
+  ]
+}
+`, name, first, second)
 }
 
 func testAccEvaluatorsPreCheck(t *testing.T) {

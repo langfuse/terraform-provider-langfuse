@@ -133,7 +133,7 @@ Optional:
 
 Required:
 
-- `column` (String) Observation column to filter on. The API accepts a fixed set of column/type pairs, for example `type`, `name`, `level`, `traceName`, `experimentId`, `datasetId` (dataset ID, not name) with `stringOptions`; `version`, `release`, `statusMessage`, `providedModelName`, `promptName`, `userId`, `sessionId`, `experimentName` with `string`; `promptVersion`, `toolCalls` with `number`; `tags`, `calledToolNames` with `arrayOptions`; `metadata` with `stringObject`; `isRootObservation`, `isExperimentItemRootSpan` with `boolean`; `parentObservationId` with `null`.
+- `column` (String) Observation column to filter on. The API accepts a fixed set of column/type pairs, for example `type`, `name`, `level`, `traceName`, `experimentId`, `datasetId` (dataset ID, not name) with `stringOptions`; `version`, `release`, `statusMessage`, `providedModelName`, `promptName`, `userId`, `sessionId`, `experimentName` with `string`; `promptVersion`, `toolCalls` with `number`; `tags`, `calledToolNames` with `arrayOptions`; `metadata` with `stringObject`; `isRootObservation`, `isExperimentItemRootSpan` with `boolean`; `parentObservationId` with `null`. An `isExperimentItemRootSpan` = `true` filter marks the rule as an experiment rule: it must be the last filter and the only one on that column.
 - `operator` (String) Comparison operator, for example `=`, `contains`, `>`, `any of`, `none of`, `all of`, `<>`, `is null`, `is not null`. Valid operators depend on `type`.
 - `type` (String) Filter type. Valid values: `datetime`, `string`, `number`, `stringOptions`, `categoryOptions`, `arrayOptions`, `stringObject`, `numberObject`, `boolean`, `null`.
 

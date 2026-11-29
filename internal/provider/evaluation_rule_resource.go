@@ -185,7 +185,8 @@ func (r *evaluationRuleResource) Schema(ctx context.Context, req resource.Schema
 								"`type`, `name`, `level`, `traceName`, `experimentId`, `datasetId` (dataset ID, not name) with `stringOptions`; " +
 								"`version`, `release`, `statusMessage`, `providedModelName`, `promptName`, `userId`, `sessionId`, `experimentName` with `string`; " +
 								"`promptVersion`, `toolCalls` with `number`; `tags`, `calledToolNames` with `arrayOptions`; `metadata` with `stringObject`; " +
-								"`isRootObservation`, `isExperimentItemRootSpan` with `boolean`; `parentObservationId` with `null`.",
+								"`isRootObservation`, `isExperimentItemRootSpan` with `boolean`; `parentObservationId` with `null`. " +
+								"An `isExperimentItemRootSpan` = `true` filter marks the rule as an experiment rule: it must be the last filter and the only one on that column.",
 						},
 						"key": schema.StringAttribute{
 							Optional:    true,
@@ -271,6 +272,10 @@ func (r *evaluationRuleResource) ValidateConfig(ctx context.Context, req resourc
 		if _, err := ruleFilterToAPI(ctx, f); err != nil {
 			resp.Diagnostics.AddAttributeError(p, "Invalid filter", err.Error())
 		}
+	}
+
+	if i, err := checkExperimentRootFilterPlacement(filters); err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("filter").AtListIndex(i), "Invalid filter", err.Error())
 	}
 }
 
@@ -448,6 +453,10 @@ func buildEvaluationRuleRequest(ctx context.Context, plan evaluationRuleResource
 			}
 			apiReq.Filter = append(apiReq.Filter, apiFilter)
 		}
+		if i, err := checkExperimentRootFilterPlacement(filters); err != nil {
+			diags.AddAttributeError(path.Root("filter").AtListIndex(i), "Invalid filter", err.Error())
+			return nil, diags
+		}
 	}
 
 	if !plan.EvaluatorAssignments.IsNull() && !plan.EvaluatorAssignments.IsUnknown() {
@@ -470,6 +479,49 @@ func buildEvaluationRuleRequest(ctx context.Context, plan evaluationRuleResource
 	}
 
 	return apiReq, diags
+}
+
+// experimentRootFilterColumn is the column of the filter that marks a rule as
+// an experiment rule.
+const experimentRootFilterColumn = "isExperimentItemRootSpan"
+
+// checkExperimentRootFilterPlacement enforces the one shape the API keeps for
+// the experiment marker filter (isExperimentItemRootSpan = true). On every
+// write the API drops all filters on that column and appends a single marker,
+// so a marker that is not last, or any second filter on the column, would come
+// back in a different position and no longer match the plan. It returns the
+// index of the offending filter. The check is skipped while any filter on the
+// column is not fully known.
+func checkExperimentRootFilterPlacement(filters []ruleFilterModel) (int, error) {
+	var onColumn []int
+	hasMarker := false
+	for i, f := range filters {
+		if f.Column.IsUnknown() {
+			return 0, nil
+		}
+		if f.Column.ValueString() != experimentRootFilterColumn {
+			continue
+		}
+		if f.Type.IsUnknown() || f.Operator.IsUnknown() || f.Value.IsUnknown() {
+			return 0, nil
+		}
+		onColumn = append(onColumn, i)
+		if f.Type.ValueString() == filterTypeBoolean && f.Operator.ValueString() == "=" {
+			if v, err := strconv.ParseBool(f.Value.ValueString()); err == nil && v {
+				hasMarker = true
+			}
+		}
+	}
+	if !hasMarker {
+		return 0, nil
+	}
+	if len(onColumn) > 1 {
+		return onColumn[1], fmt.Errorf("only one filter on %q is allowed when it is set to true; the API removes every other filter on this column", experimentRootFilterColumn)
+	}
+	if onColumn[0] != len(filters)-1 {
+		return onColumn[0], fmt.Errorf("the %q = true filter must be the last entry in \"filter\"; the API always moves it there", experimentRootFilterColumn)
+	}
+	return 0, nil
 }
 
 // ruleFilterToAPI converts one filter into its typed API shape, validating
