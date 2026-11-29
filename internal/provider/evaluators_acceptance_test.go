@@ -164,6 +164,36 @@ func TestAccLangfuseEvaluatorTypeChangeReplaces(t *testing.T) {
 	})
 }
 
+// Removing model_config must switch the evaluator back to the project default
+// model. The API only does that for an explicit "modelConfig": null.
+func TestAccLangfuseEvaluatorModelConfigRemoval(t *testing.T) {
+	if os.Getenv("TF_ACC") != "1" {
+		t.Skip("TF_ACC not set - skipping acceptance test")
+	}
+
+	testAccEvaluatorsPreCheck(t)
+
+	name := fmt.Sprintf("acc-model-%d", rand.Intn(1000000))
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckLangfuseResourcesDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccJudgeWithModelConfig(name, true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("langfuse_evaluator.single", "model_config.provider", "openai"),
+					resource.TestCheckResourceAttr("langfuse_evaluator.single", "model_config.model", "gpt-4.1-mini"),
+				),
+			},
+			{
+				Config: testAccJudgeWithModelConfig(name, false),
+				Check:  resource.TestCheckNoResourceAttr("langfuse_evaluator.single", "model_config.provider"),
+			},
+		},
+	})
+}
+
 func testAccEvaluatorsPreCheck(t *testing.T) {
 	t.Helper()
 	if v := os.Getenv("LANGFUSE_HOST"); v == "" {
@@ -291,6 +321,19 @@ resource "langfuse_evaluator" "single" {
 }
 
 func testAccJudgeOnlyConfig(name string) string {
+	return testAccJudgeWithModelConfig(name, false)
+}
+
+func testAccJudgeWithModelConfig(name string, withModelConfig bool) string {
+	modelConfig := ""
+	if withModelConfig {
+		modelConfig = `
+  model_config = {
+    provider = "openai"
+    model    = "gpt-4.1-mini"
+  }
+`
+	}
 	return testAccEvaluatorsProviderBlock() + fmt.Sprintf(`
 resource "langfuse_evaluator" "single" {
   project_public_key = local.project_public_key
@@ -301,10 +344,10 @@ resource "langfuse_evaluator" "single" {
   prompt = [
     { role = "user", content = "Is {{output}} polite? Answer true or false." },
   ]
-
+%s
   output_definition = {
     data_type = "BOOLEAN"
   }
 }
-`, name)
+`, name, modelConfig)
 }

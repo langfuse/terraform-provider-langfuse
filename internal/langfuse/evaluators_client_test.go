@@ -155,3 +155,54 @@ func indexOf(s, substr string) int {
 	}
 	return -1
 }
+
+// A missing modelConfig means "keep the current model" on update, so an
+// llm_as_judge request without one must carry an explicit null. A code
+// request must never carry the key because its schema is strict.
+func TestEvaluatorRequest_ModelConfigSerialisation(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		req     EvaluatorRequest
+		wantKey bool
+		want    string
+	}{
+		"llm_as_judge without model config sends null": {
+			req:     EvaluatorRequest{Name: "n", Type: EvaluatorTypeLlmAsJudge},
+			wantKey: true,
+			want:    "null",
+		},
+		"llm_as_judge with model config sends it": {
+			req:     EvaluatorRequest{Name: "n", Type: EvaluatorTypeLlmAsJudge, ModelConfig: &EvaluatorModelConfig{Provider: "openai", Model: "gpt-4.1-mini"}},
+			wantKey: true,
+			want:    `{"provider":"openai","model":"gpt-4.1-mini"}`,
+		},
+		"code omits the key": {
+			req: EvaluatorRequest{Name: "n", Type: EvaluatorTypeCode, SourceCode: "x", SourceCodeLanguage: "PYTHON"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// Marshal through a pointer, as the client does.
+			body, err := json.Marshal(&tc.req)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			var got map[string]json.RawMessage
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			raw, ok := got["modelConfig"]
+			if ok != tc.wantKey {
+				t.Fatalf("modelConfig present = %v, want %v: %s", ok, tc.wantKey, body)
+			}
+			if ok && string(raw) != tc.want {
+				t.Errorf("modelConfig = %s, want %s", raw, tc.want)
+			}
+			if string(got["name"]) != `"n"` || got["description"] == nil {
+				t.Errorf("other fields must be unchanged: %s", body)
+			}
+		})
+	}
+}

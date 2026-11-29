@@ -84,7 +84,8 @@ type Evaluator struct {
 //
 // Description is always sent so that null clears an existing description.
 // Type-specific fields are omitted when empty so that a code evaluator never
-// carries LLM fields and vice versa.
+// carries LLM fields and vice versa. The exception is ModelConfig on an
+// llm_as_judge evaluator, see MarshalJSON.
 type EvaluatorRequest struct {
 	Name        string  `json:"name"`
 	Description *string `json:"description"`
@@ -99,6 +100,22 @@ type EvaluatorRequest struct {
 	// code
 	SourceCode         string `json:"sourceCode,omitempty"`
 	SourceCodeLanguage string `json:"sourceCodeLanguage,omitempty"`
+}
+
+// MarshalJSON sends an explicit "modelConfig": null for an llm_as_judge
+// evaluator without a model configuration. On update the API reads a missing
+// key as "keep the current model" and only an explicit null as "use the
+// project default", so omitting it would make a removed model_config stick.
+// Code evaluators never carry the key: their request schema rejects it.
+func (r EvaluatorRequest) MarshalJSON() ([]byte, error) {
+	type plain EvaluatorRequest
+	if r.Type != EvaluatorTypeLlmAsJudge || r.ModelConfig != nil {
+		return json.Marshal(plain(r))
+	}
+	return json.Marshal(struct {
+		plain
+		ModelConfig json.RawMessage `json:"modelConfig"`
+	}{plain: plain(r), ModelConfig: json.RawMessage("null")})
 }
 
 // UpdateEvaluatorMetadataRequest renames or re-describes an evaluator without
