@@ -141,8 +141,10 @@ func (r *evaluatorResource) Schema(ctx context.Context, req resource.SchemaReque
 				Description: "The project secret key used to authenticate API calls.",
 			},
 			"name": schema.StringAttribute{
-				Required:    true,
-				Description: "Human-readable evaluator name. Names are not identifiers and do not need to be unique.",
+				Required: true,
+				Description: "Human-readable evaluator name. Names are not identifiers and do not need to be unique. " +
+					"For an `llm_as_judge` evaluator Langfuse uses the evaluator name as the name of the scores it produces, so renaming it changes the name of the scores it produces from then on. " +
+					"A `code` evaluator names its scores in `source_code`, so renaming it does not change them.",
 			},
 			"description": schema.StringAttribute{
 				Optional:    true,

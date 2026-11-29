@@ -104,7 +104,7 @@ resource "langfuse_evaluator" "answer_length" {
 
 ### Required
 
-- `name` (String) Human-readable evaluator name. Names are not identifiers and do not need to be unique.
+- `name` (String) Human-readable evaluator name. Names are not identifiers and do not need to be unique. For an `llm_as_judge` evaluator Langfuse uses the evaluator name as the name of the scores it produces, so renaming it changes the name of the scores it produces from then on. A `code` evaluator names its scores in `source_code`, so renaming it does not change them.
 - `project_public_key` (String, Sensitive) The project public key used to authenticate API calls.
 - `project_secret_key` (String, Sensitive) The project secret key used to authenticate API calls.
 - `type` (String) The evaluator type. Valid values: `llm_as_judge`, `code`. The type of an existing evaluator cannot change, so changing it recreates the resource.
