@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -69,10 +70,10 @@ func TestAccLangfuseEvaluators(t *testing.T) {
 					resource.TestCheckResourceAttr("langfuse_evaluation_rule.rule", "filter.1.value", "acceptance-user"),
 					resource.TestCheckResourceAttr("langfuse_evaluation_rule.rule", "filter.2.key", "tenant"),
 					resource.TestCheckResourceAttr("langfuse_evaluation_rule.rule", "evaluator_assignments.#", "2"),
-					resource.TestCheckResourceAttrPair("langfuse_evaluation_rule.rule", "evaluator_assignments.0.evaluator_id", "langfuse_evaluator.judge", "id"),
-					resource.TestCheckResourceAttrPair("langfuse_evaluation_rule.rule", "evaluator_assignments.1.evaluator_id", "langfuse_evaluator.code", "id"),
-					resource.TestCheckResourceAttr("langfuse_evaluation_rule.rule", "evaluator_assignments.0.variable_mapping.#", "2"),
-					resource.TestCheckNoResourceAttr("langfuse_evaluation_rule.rule", "evaluator_assignments.1.variable_mapping"),
+					resource.TestCheckTypeSetElemAttrPair("langfuse_evaluation_rule.rule", "evaluator_assignments.*.evaluator_id", "langfuse_evaluator.judge", "id"),
+					resource.TestCheckTypeSetElemAttrPair("langfuse_evaluation_rule.rule", "evaluator_assignments.*.evaluator_id", "langfuse_evaluator.code", "id"),
+					testAccCheckAssignmentMappingCount("langfuse_evaluation_rule.rule", "langfuse_evaluator.judge", 2),
+					testAccCheckAssignmentMappingCount("langfuse_evaluation_rule.rule", "langfuse_evaluator.code", 0),
 				),
 			},
 			// Step 2: re-apply the same config; there must be no drift.
@@ -281,7 +282,7 @@ func TestAccLangfuseEvaluatorTypeChangeCreateBeforeDestroy(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("langfuse_evaluator.swapped", "type", "llm_as_judge"),
 					resource.TestCheckResourceAttr("langfuse_evaluation_rule.uses_swapped", "enabled", "true"),
-					resource.TestCheckResourceAttrPair("langfuse_evaluation_rule.uses_swapped", "evaluator_assignments.0.evaluator_id", "langfuse_evaluator.swapped", "id"),
+					resource.TestCheckTypeSetElemAttrPair("langfuse_evaluation_rule.uses_swapped", "evaluator_assignments.*.evaluator_id", "langfuse_evaluator.swapped", "id"),
 				),
 			},
 		},
@@ -348,6 +349,45 @@ func testAccEvaluatorsPreCheck(t *testing.T) {
 
 // testAccProjectScopedImportID builds <project_public_key>:<project_secret_key>:<id>
 // from the state of the given resource.
+// testAccCheckAssignmentMappingCount checks how many variable_mapping entries
+// the rule stores for one evaluator. Assignments are a set, so the entry is
+// looked up by evaluator ID instead of by position. A count of 0 means the
+// mapping must be absent (null, inherited from the evaluator), not empty.
+func testAccCheckAssignmentMappingCount(ruleName, evaluatorName string, want int) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rule, ok := s.RootModule().Resources[ruleName]
+		if !ok {
+			return fmt.Errorf("resource %s not found", ruleName)
+		}
+		evaluator, ok := s.RootModule().Resources[evaluatorName]
+		if !ok {
+			return fmt.Errorf("resource %s not found", evaluatorName)
+		}
+
+		const prefix, suffix = "evaluator_assignments.", ".evaluator_id"
+		for key, value := range rule.Primary.Attributes {
+			if !strings.HasPrefix(key, prefix) || !strings.HasSuffix(key, suffix) || value != evaluator.Primary.ID {
+				continue
+			}
+			countKey := strings.TrimSuffix(key, suffix) + ".variable_mapping.#"
+			got, found := rule.Primary.Attributes[countKey]
+			if want == 0 {
+				// An omitted mapping is null and has no count at all; an
+				// explicit empty list would store a count of 0.
+				if found {
+					return fmt.Errorf("%s: assignment for %s must not store a variable_mapping, got %s entries", ruleName, evaluatorName, got)
+				}
+				return nil
+			}
+			if got != fmt.Sprint(want) {
+				return fmt.Errorf("%s: assignment for %s has %q variable_mapping entries, want %d", ruleName, evaluatorName, got, want)
+			}
+			return nil
+		}
+		return fmt.Errorf("%s: no assignment for %s", ruleName, evaluatorName)
+	}
+}
+
 func testAccProjectScopedImportID(resourceName string) resource.ImportStateIdFunc {
 	return func(s *terraform.State) (string, error) {
 		rs, ok := s.RootModule().Resources[resourceName]

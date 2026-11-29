@@ -95,7 +95,7 @@ resource "langfuse_evaluation_rule" "experiment_draft" {
 
 ### Optional
 
-- `evaluator_assignments` (Attributes List) Evaluators attached to this rule. Required (at least one) when `enabled` is `true`; a disabled rule may omit it as a draft. (see [below for nested schema](#nestedatt--evaluator_assignments))
+- `evaluator_assignments` (Attributes Set) Evaluators attached to this rule. Required (at least one) when `enabled` is `true`; a disabled rule may omit it as a draft. The order of the entries has no meaning, and each evaluator can be attached only once. (see [below for nested schema](#nestedatt--evaluator_assignments))
 - `filter` (Attributes List) Conditions used to select observations. Omit to match every incoming observation. Scalar conditions use `value`; option conditions (`stringOptions`, `arrayOptions`) use `values`. (see [below for nested schema](#nestedatt--filter))
 - `sampling` (Number) Fraction of matching observations to evaluate, between `0` and `1`. Defaults to `1`, which evaluates every match.
 

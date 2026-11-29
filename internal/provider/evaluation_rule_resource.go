@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strconv"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/float64validator"
@@ -44,7 +43,7 @@ type evaluationRuleResourceModel struct {
 	Enabled              types.Bool    `tfsdk:"enabled"`
 	Sampling             types.Float64 `tfsdk:"sampling"`
 	Filter               types.List    `tfsdk:"filter"`
-	EvaluatorAssignments types.List    `tfsdk:"evaluator_assignments"`
+	EvaluatorAssignments types.Set     `tfsdk:"evaluator_assignments"`
 }
 
 type ruleFilterModel struct {
@@ -211,9 +210,10 @@ func (r *evaluationRuleResource) Schema(ctx context.Context, req resource.Schema
 					},
 				},
 			},
-			"evaluator_assignments": schema.ListNestedAttribute{
-				Optional:    true,
-				Description: "Evaluators attached to this rule. Required (at least one) when `enabled` is `true`; a disabled rule may omit it as a draft.",
+			"evaluator_assignments": schema.SetNestedAttribute{
+				Optional: true,
+				Description: "Evaluators attached to this rule. Required (at least one) when `enabled` is `true`; a disabled rule may omit it as a draft. " +
+					"The order of the entries has no meaning, and each evaluator can be attached only once.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"evaluator_id": schema.StringAttribute{
@@ -249,6 +249,39 @@ func (r *evaluationRuleResource) ValidateConfig(ctx context.Context, req resourc
 				"Enabled rules require at least one evaluator assignment",
 				"Set enabled = false to keep the rule as a draft, or add at least one evaluator_assignments entry.",
 			)
+		}
+	}
+
+	// Terraform merges set entries that are identical, so two entries for one
+	// evaluator only survive when their variable mappings differ. The API
+	// rejects those with a 409, which is clearer to report at plan time.
+	// Entries whose mapping is not fully known yet are left alone: they may
+	// still resolve to the same value and be merged at apply time.
+	if !data.EvaluatorAssignments.IsNull() && !data.EvaluatorAssignments.IsUnknown() {
+		var assignments []evaluatorAssignmentModel
+		resp.Diagnostics.Append(data.EvaluatorAssignments.ElementsAs(ctx, &assignments, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		seen := make(map[string]bool, len(assignments))
+		for _, a := range assignments {
+			if a.EvaluatorID.IsNull() || a.EvaluatorID.IsUnknown() {
+				continue
+			}
+			mapping, err := a.VariableMapping.ToTerraformValue(ctx)
+			if err != nil || !mapping.IsFullyKnown() {
+				continue
+			}
+			id := a.EvaluatorID.ValueString()
+			if seen[id] {
+				resp.Diagnostics.AddAttributeError(
+					path.Root("evaluator_assignments"),
+					"Duplicate evaluator assignment",
+					fmt.Sprintf("Evaluator %q is assigned more than once. Each evaluator can be attached to a rule only once.", id),
+				)
+				break
+			}
+			seen[id] = true
 		}
 	}
 
@@ -411,7 +444,7 @@ func (r *evaluationRuleResource) ImportState(ctx context.Context, req resource.I
 		ProjectPublicKey:     types.StringValue(publicKey),
 		ProjectSecretKey:     types.StringValue(secretKey),
 		Filter:               types.ListNull(ruleFilterObjectType),
-		EvaluatorAssignments: types.ListNull(evaluatorAssignmentObjectType),
+		EvaluatorAssignments: types.SetNull(evaluatorAssignmentObjectType),
 	}
 	state, diags := mapEvaluationRuleToState(ctx, rule, prior)
 	resp.Diagnostics.Append(diags...)
@@ -656,33 +689,6 @@ func ruleFilterFromAPI(f langfuse.EvaluationRuleFilter, prior *ruleFilterModel) 
 	return model
 }
 
-// orderAssignmentsLikePrior reorders the assignments returned by the API to
-// follow the order of the prior (planned or stored) evaluator IDs. The API
-// does not guarantee an order: every write recreates all assignments with one
-// timestamp and reads sort by that timestamp alone. Evaluator IDs are unique
-// within a rule, so they identify an assignment. Assignments the prior does
-// not know about keep their API order and come last.
-func orderAssignmentsLikePrior(assignments []langfuse.EvaluatorAssignment, priorIDs []string) []langfuse.EvaluatorAssignment {
-	rank := make(map[string]int, len(priorIDs))
-	for i, id := range priorIDs {
-		if _, seen := rank[id]; !seen {
-			rank[id] = i
-		}
-	}
-	position := func(a langfuse.EvaluatorAssignment) int {
-		if i, ok := rank[a.EvaluatorID]; ok {
-			return i
-		}
-		return len(priorIDs)
-	}
-
-	ordered := append([]langfuse.EvaluatorAssignment(nil), assignments...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		return position(ordered[i]) < position(ordered[j])
-	})
-	return ordered
-}
-
 // mapEvaluationRuleToState converts an API rule into resource state. The prior
 // model supplies the project credentials and keeps omitted lists null.
 func mapEvaluationRuleToState(ctx context.Context, rule *langfuse.EvaluationRule, prior evaluationRuleResourceModel) (evaluationRuleResourceModel, diag.Diagnostics) {
@@ -696,7 +702,7 @@ func mapEvaluationRuleToState(ctx context.Context, rule *langfuse.EvaluationRule
 		Enabled:              types.BoolValue(rule.Enabled),
 		Sampling:             types.Float64Value(rule.Sampling),
 		Filter:               types.ListNull(ruleFilterObjectType),
-		EvaluatorAssignments: types.ListNull(evaluatorAssignmentObjectType),
+		EvaluatorAssignments: types.SetNull(evaluatorAssignmentObjectType),
 	}
 
 	if len(rule.Filter) > 0 {
@@ -719,19 +725,12 @@ func mapEvaluationRuleToState(ctx context.Context, rule *langfuse.EvaluationRule
 		state.Filter = types.ListValueMust(ruleFilterObjectType, []attr.Value{})
 	}
 
+	// The API does not guarantee an order for assignments: every write
+	// recreates all of them with one timestamp and reads sort by that timestamp
+	// alone. The attribute is a set, so no ordering is applied here.
 	if len(rule.EvaluatorAssignments) > 0 {
-		var priorAssignments []evaluatorAssignmentModel
-		if !prior.EvaluatorAssignments.IsNull() && !prior.EvaluatorAssignments.IsUnknown() {
-			diags.Append(prior.EvaluatorAssignments.ElementsAs(ctx, &priorAssignments, false)...)
-		}
-		priorIDs := make([]string, 0, len(priorAssignments))
-		for _, a := range priorAssignments {
-			priorIDs = append(priorIDs, a.EvaluatorID.ValueString())
-		}
-		apiAssignments := orderAssignmentsLikePrior(rule.EvaluatorAssignments, priorIDs)
-
-		assignments := make([]evaluatorAssignmentModel, 0, len(apiAssignments))
-		for _, a := range apiAssignments {
+		assignments := make([]evaluatorAssignmentModel, 0, len(rule.EvaluatorAssignments))
+		for _, a := range rule.EvaluatorAssignments {
 			mapping, mDiags := variableMappingsToList(ctx, a.VariableMapping)
 			diags.Append(mDiags...)
 			assignments = append(assignments, evaluatorAssignmentModel{
@@ -739,11 +738,11 @@ func mapEvaluationRuleToState(ctx context.Context, rule *langfuse.EvaluationRule
 				VariableMapping: mapping,
 			})
 		}
-		list, lDiags := types.ListValueFrom(ctx, evaluatorAssignmentObjectType, assignments)
-		diags.Append(lDiags...)
-		state.EvaluatorAssignments = list
+		set, sDiags := types.SetValueFrom(ctx, evaluatorAssignmentObjectType, assignments)
+		diags.Append(sDiags...)
+		state.EvaluatorAssignments = set
 	} else if !prior.EvaluatorAssignments.IsNull() && !prior.EvaluatorAssignments.IsUnknown() && len(prior.EvaluatorAssignments.Elements()) == 0 {
-		state.EvaluatorAssignments = types.ListValueMust(evaluatorAssignmentObjectType, []attr.Value{})
+		state.EvaluatorAssignments = types.SetValueMust(evaluatorAssignmentObjectType, []attr.Value{})
 	}
 
 	return state, diags

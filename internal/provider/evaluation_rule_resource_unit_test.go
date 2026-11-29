@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"testing"
 
@@ -54,7 +53,7 @@ func baseRuleModel() evaluationRuleResourceModel {
 		Enabled:              types.BoolValue(true),
 		Sampling:             types.Float64Value(0.5),
 		Filter:               types.ListNull(ruleFilterObjectType),
-		EvaluatorAssignments: types.ListNull(evaluatorAssignmentObjectType),
+		EvaluatorAssignments: types.SetNull(evaluatorAssignmentObjectType),
 	}
 }
 
@@ -105,7 +104,7 @@ func fullRuleModel(t *testing.T) evaluationRuleResourceModel {
 	if diags.HasError() {
 		t.Fatalf("mapping: %v", diags)
 	}
-	assignments, diags := types.ListValueFrom(ctx, evaluatorAssignmentObjectType, []evaluatorAssignmentModel{
+	assignments, diags := types.SetValueFrom(ctx, evaluatorAssignmentObjectType, []evaluatorAssignmentModel{
 		{EvaluatorID: types.StringValue("ev-llm"), VariableMapping: mapping},
 		{EvaluatorID: types.StringValue("ev-code"), VariableMapping: types.ListNull(variableMappingObjectType)},
 	})
@@ -186,7 +185,16 @@ func TestEvaluationRuleResource_Create(t *testing.T) {
 			if len(assignments) != 2 {
 				t.Fatalf("expected 2 assignments, got %s", body)
 			}
-			if assignments[1].(map[string]any)["variableMapping"] != nil {
+			// Assignments are a set, so look them up by evaluator, not position.
+			byEvaluator := map[string]map[string]any{}
+			for _, a := range assignments {
+				entry := a.(map[string]any)
+				byEvaluator[entry["evaluatorId"].(string)] = entry
+			}
+			if mapping, ok := byEvaluator["ev-llm"]["variableMapping"].([]any); !ok || len(mapping) != 2 {
+				t.Errorf("configured variable_mapping must be sent for its own evaluator: %s", body)
+			}
+			if entry, ok := byEvaluator["ev-code"]; !ok || entry["variableMapping"] != nil {
 				t.Errorf("omitted variable_mapping must be sent as null to inherit: %s", body)
 			}
 			if got["sampling"] != 0.5 || got["enabled"] != true {
@@ -303,7 +311,7 @@ func TestEvaluationRuleResource_Read_PreservesValueSpelling(t *testing.T) {
 		filterModel("boolean", "bookmarked", "", "=", "TRUE", nil),
 	})
 	state.Filter = filters
-	assignments, _ := types.ListValueFrom(ctx, evaluatorAssignmentObjectType, []evaluatorAssignmentModel{
+	assignments, _ := types.SetValueFrom(ctx, evaluatorAssignmentObjectType, []evaluatorAssignmentModel{
 		{EvaluatorID: types.StringValue("ev-1"), VariableMapping: types.ListNull(variableMappingObjectType)},
 	})
 	state.EvaluatorAssignments = assignments
@@ -415,6 +423,23 @@ func TestEvaluationRuleResource_ValidateConfig(t *testing.T) {
 		m.Filter = filters
 		return m
 	}
+	withAssignments := func(as ...evaluatorAssignmentModel) evaluationRuleResourceModel {
+		m := fullRuleModel(t)
+		assignments, diags := types.SetValueFrom(ctx, evaluatorAssignmentObjectType, as)
+		if diags.HasError() {
+			t.Fatalf("assignments: %v", diags)
+		}
+		m.EvaluatorAssignments = assignments
+		return m
+	}
+	outputMapping, _ := types.ListValueFrom(ctx, variableMappingObjectType, []variableMappingModel{
+		{Variable: types.StringValue("output"), Source: types.StringValue("output"), JSONPath: types.StringNull()},
+	})
+	partlyUnknownMapping, _ := types.ListValueFrom(ctx, variableMappingObjectType, []variableMappingModel{
+		{Variable: types.StringValue("output"), Source: types.StringUnknown(), JSONPath: types.StringNull()},
+	})
+	inherit := types.ListNull(variableMappingObjectType)
+
 	userFilter := filterModel("string", "userId", "", "=", "u", nil)
 	experimentRoot := func(value string) ruleFilterModel {
 		return filterModel("boolean", "isExperimentItemRootSpan", "", "=", value, nil)
@@ -425,6 +450,33 @@ func TestEvaluationRuleResource_ValidateConfig(t *testing.T) {
 		wantError bool
 	}{
 		"valid": {model: fullRuleModel(t)},
+		// Identical entries are merged by Terraform; entries for one evaluator
+		// with different mappings are not, and the API rejects them.
+		"same evaluator assigned twice": {
+			model: withAssignments(
+				evaluatorAssignmentModel{EvaluatorID: types.StringValue("ev-1"), VariableMapping: outputMapping},
+				evaluatorAssignmentModel{EvaluatorID: types.StringValue("ev-1"), VariableMapping: inherit},
+			),
+			wantError: true,
+		},
+		"same evaluator with an unknown mapping is deferred": {
+			model: withAssignments(
+				evaluatorAssignmentModel{EvaluatorID: types.StringValue("ev-1"), VariableMapping: types.ListUnknown(variableMappingObjectType)},
+				evaluatorAssignmentModel{EvaluatorID: types.StringValue("ev-1"), VariableMapping: inherit},
+			),
+		},
+		"same evaluator with a partly unknown mapping is deferred": {
+			model: withAssignments(
+				evaluatorAssignmentModel{EvaluatorID: types.StringValue("ev-1"), VariableMapping: partlyUnknownMapping},
+				evaluatorAssignmentModel{EvaluatorID: types.StringValue("ev-1"), VariableMapping: outputMapping},
+			),
+		},
+		"unknown evaluator IDs are deferred": {
+			model: withAssignments(
+				evaluatorAssignmentModel{EvaluatorID: types.StringUnknown(), VariableMapping: outputMapping},
+				evaluatorAssignmentModel{EvaluatorID: types.StringUnknown(), VariableMapping: inherit},
+			),
+		},
 		// The API moves the experiment marker filter to the end and drops any
 		// other filter on its column, so only that shape is accepted.
 		"experiment marker last":                   {model: withFilters(userFilter, experimentRoot("true"))},
@@ -628,9 +680,9 @@ func TestEvaluationRuleResource_Create_PreservesUntrimmedName(t *testing.T) {
 	}
 }
 
-// The API does not guarantee the order of evaluator assignments, so state must
-// follow the planned order whatever order the response uses.
-func TestEvaluationRuleResource_Create_KeepsPlannedAssignmentOrder(t *testing.T) {
+// The API does not guarantee the order of evaluator assignments. They are a
+// set, so a response in a different order must still match the plan.
+func TestEvaluationRuleResource_Create_IgnoresAssignmentOrder(t *testing.T) {
 	t.Parallel()
 
 	ctrl := gomock.NewController(t)
@@ -664,49 +716,53 @@ func TestEvaluationRuleResource_Create_KeepsPlannedAssignmentOrder(t *testing.T)
 		t.Fatalf("unexpected diagnostics getting state: %v", diags)
 	}
 	if !model.EvaluatorAssignments.Equal(plan.EvaluatorAssignments) {
-		t.Errorf("assignments must follow the planned order\nplan:  %v\nstate: %v", plan.EvaluatorAssignments, model.EvaluatorAssignments)
+		t.Errorf("assignments must match the plan whatever order the API uses\nplan:  %v\nstate: %v", plan.EvaluatorAssignments, model.EvaluatorAssignments)
 	}
 }
 
-func TestOrderAssignmentsLikePrior(t *testing.T) {
+// Import has no configuration to compare with, so the imported assignments
+// must not depend on the order the API happens to return.
+func TestEvaluationRuleResource_ImportState_IgnoresAssignmentOrder(t *testing.T) {
 	t.Parallel()
 
-	ids := func(assignments []langfuse.EvaluatorAssignment) []string {
-		out := make([]string, 0, len(assignments))
-		for _, a := range assignments {
-			out = append(out, a.EvaluatorID)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	r, client, s := setupEvaluationRuleResource(t, ctrl)
+
+	mapping := []langfuse.PromptVariableMapping{{Variable: "output", Source: "output"}}
+	inOrder := []langfuse.EvaluatorAssignment{{EvaluatorID: "ev-1", VariableMapping: mapping}, {EvaluatorID: "ev-2"}}
+	reversed := []langfuse.EvaluatorAssignment{inOrder[1], inOrder[0]}
+
+	imported := make([]evaluationRuleResourceModel, 0, 2)
+	for _, assignments := range [][]langfuse.EvaluatorAssignment{inOrder, reversed} {
+		client.EXPECT().GetEvaluationRule(ctx, "rule-1").Return(&langfuse.EvaluationRule{
+			ID:                   "rule-1",
+			Name:                 "Imported",
+			Enabled:              true,
+			Sampling:             1,
+			EvaluatorAssignments: assignments,
+		}, nil)
+
+		var importResp resource.ImportStateResponse
+		importResp.State.Schema = s
+		r.ImportState(ctx, resource.ImportStateRequest{ID: "pk-imp:sk-imp:rule-1"}, &importResp)
+		if importResp.Diagnostics.HasError() {
+			t.Fatalf("unexpected diagnostics from ImportState: %v", importResp.Diagnostics)
 		}
-		return out
-	}
-	api := func(evaluatorIDs ...string) []langfuse.EvaluatorAssignment {
-		out := make([]langfuse.EvaluatorAssignment, 0, len(evaluatorIDs))
-		for _, id := range evaluatorIDs {
-			out = append(out, langfuse.EvaluatorAssignment{EvaluatorID: id})
+
+		var model evaluationRuleResourceModel
+		if diags := importResp.State.Get(ctx, &model); diags.HasError() {
+			t.Fatalf("unexpected diagnostics getting state: %v", diags)
 		}
-		return out
+		imported = append(imported, model)
 	}
 
-	tests := map[string]struct {
-		api   []string
-		prior []string
-		want  []string
-	}{
-		"follows prior order":                    {api: []string{"c", "a", "b"}, prior: []string{"a", "b", "c"}, want: []string{"a", "b", "c"}},
-		"no prior keeps API order":               {api: []string{"c", "a", "b"}, prior: nil, want: []string{"c", "a", "b"}},
-		"unknown assignments come last in order": {api: []string{"y", "b", "x", "a"}, prior: []string{"a", "b"}, want: []string{"a", "b", "y", "x"}},
-		"removed prior entries are skipped":      {api: []string{"c", "a"}, prior: []string{"a", "b", "c"}, want: []string{"a", "c"}},
+	if len(imported[0].EvaluatorAssignments.Elements()) != 2 {
+		t.Fatalf("expected 2 imported assignments, got %v", imported[0].EvaluatorAssignments)
 	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			input := api(tc.api...)
-			got := ids(orderAssignmentsLikePrior(input, tc.prior))
-			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
-				t.Errorf("got %v, want %v", got, tc.want)
-			}
-			if fmt.Sprint(ids(input)) != fmt.Sprint(tc.api) {
-				t.Errorf("input must not be reordered in place, got %v", ids(input))
-			}
-		})
+	if !imported[0].EvaluatorAssignments.Equal(imported[1].EvaluatorAssignments) {
+		t.Errorf("imported assignments must not depend on the API order\nfirst:  %v\nsecond: %v", imported[0].EvaluatorAssignments, imported[1].EvaluatorAssignments)
 	}
 }
