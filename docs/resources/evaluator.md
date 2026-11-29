@@ -107,7 +107,7 @@ resource "langfuse_evaluator" "answer_length" {
 - `name` (String) Human-readable evaluator name. Names are not identifiers and do not need to be unique. For an `llm_as_judge` evaluator Langfuse uses the evaluator name as the name of the scores it produces, so renaming it changes the name of the scores it produces from then on. A `code` evaluator names its scores in `source_code`, so renaming it does not change them.
 - `project_public_key` (String, Sensitive) The project public key used to authenticate API calls.
 - `project_secret_key` (String, Sensitive) The project secret key used to authenticate API calls.
-- `type` (String) The evaluator type. Valid values: `llm_as_judge`, `code`. The type of an existing evaluator cannot change, so changing it recreates the resource.
+- `type` (String) The evaluator type. Valid values: `llm_as_judge`, `code`. The type of an existing evaluator cannot change, so changing it recreates the resource. By default Terraform deletes the old evaluator first; Langfuse then removes it from its evaluation rules and disables any rule left without evaluators until the rule is updated. For an evaluator referenced by a `langfuse_evaluation_rule`, set `lifecycle { create_before_destroy = true }` to avoid that gap.
 
 ### Optional
 

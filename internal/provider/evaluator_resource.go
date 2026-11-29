@@ -151,8 +151,10 @@ func (r *evaluatorResource) Schema(ctx context.Context, req resource.SchemaReque
 				Description: "Optional human-readable evaluator description.",
 			},
 			"type": schema.StringAttribute{
-				Required:    true,
-				Description: "The evaluator type. Valid values: `llm_as_judge`, `code`. The type of an existing evaluator cannot change, so changing it recreates the resource.",
+				Required: true,
+				Description: "The evaluator type. Valid values: `llm_as_judge`, `code`. The type of an existing evaluator cannot change, so changing it recreates the resource. " +
+					"By default Terraform deletes the old evaluator first; Langfuse then removes it from its evaluation rules and disables any rule left without evaluators until the rule is updated. " +
+					"For an evaluator referenced by a `langfuse_evaluation_rule`, set `lifecycle { create_before_destroy = true }` to avoid that gap.",
 				Validators: []validator.String{
 					stringvalidator.OneOf(langfuse.EvaluatorTypeLlmAsJudge, langfuse.EvaluatorTypeCode),
 				},
