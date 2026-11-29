@@ -183,8 +183,10 @@ func (r *evaluatorResource) Schema(ctx context.Context, req resource.SchemaReque
 				},
 			},
 			"model_config": schema.SingleNestedAttribute{
-				Optional:    true,
-				Description: "Explicit model configuration for an `llm_as_judge` evaluator. Omit to use the project's default evaluation model. The provider must match a `provider_name` of an existing `langfuse_llm_connection` in the project.",
+				Optional: true,
+				Description: "Explicit model configuration for an `llm_as_judge` evaluator. Omit to use the project's default evaluation model. The provider must match a `provider_name` of an existing `langfuse_llm_connection` in the project. " +
+					"Model parameters (such as temperature) cannot be managed here because the public API does not expose them. " +
+					"An evaluator created in the Langfuse UI with model parameters loses them the first time Terraform changes its definition, for example after an import.",
 				Attributes: map[string]schema.Attribute{
 					"provider": schema.StringAttribute{
 						Required:    true,

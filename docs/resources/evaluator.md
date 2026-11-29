@@ -112,7 +112,7 @@ resource "langfuse_evaluator" "answer_length" {
 ### Optional
 
 - `description` (String) Optional human-readable evaluator description.
-- `model_config` (Attributes) Explicit model configuration for an `llm_as_judge` evaluator. Omit to use the project's default evaluation model. The provider must match a `provider_name` of an existing `langfuse_llm_connection` in the project. (see [below for nested schema](#nestedatt--model_config))
+- `model_config` (Attributes) Explicit model configuration for an `llm_as_judge` evaluator. Omit to use the project's default evaluation model. The provider must match a `provider_name` of an existing `langfuse_llm_connection` in the project. Model parameters (such as temperature) cannot be managed here because the public API does not expose them. An evaluator created in the Langfuse UI with model parameters loses them the first time Terraform changes its definition, for example after an import. (see [below for nested schema](#nestedatt--model_config))
 - `output_definition` (Attributes) Structured output schema returned by an `llm_as_judge` evaluator. Required for `llm_as_judge`; must not be set for `code`. (see [below for nested schema](#nestedatt--output_definition))
 - `prompt` (Attributes List) Ordered chat messages used by an `llm_as_judge` evaluator. Variables use `{{variable}}` syntax. A `system` message is only allowed as the first message. Required for `llm_as_judge`; must not be set for `code`. (see [below for nested schema](#nestedatt--prompt))
 - `source_code` (String) Source code executed for each matched observation by a `code` evaluator. Required for `code`; must not be set for `llm_as_judge`.
