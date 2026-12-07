@@ -4,6 +4,7 @@ version: "3.9"
 # ‑ Postgres, ClickHouse, Redis and MinIO are started with test credentials and
 #   in-container volumes (data is thrown away when the stack is removed).
 # ‑ The langfuse-web container exposes port 3000 so provider tests can talk to it.
+# ‑ The langfuse-worker container processes background jobs such as project deletion.
 #
 # Usage:
 #   docker compose -f testdata/docker-compose.yml up -d
@@ -69,35 +70,15 @@ services:
     volumes:
       - minio_data:/data
 
-  langfuse-web:
-    image: langfuse/langfuse:latest
+  # The worker processes background queues, including the asynchronous cleanup of
+  # deleted projects; without it an organization with deleted projects can never
+  # be deleted.
+  langfuse-worker:
+    image: langfuse/langfuse-worker:latest
     depends_on:
-      postgres:
+      langfuse-web:
         condition: service_healthy
-      clickhouse:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      minio:
-        condition: service_healthy
-    ports:
-      - "3000:3000"
-    environment:
-      ADMIN_API_KEY: test_admin_key
-      # Enterprise license key for admin API access (from environment)
-      LANGFUSE_EE_LICENSE_KEY: ${LANGFUSE_EE_LICENSE_KEY:-}
-      LANGFUSE_INIT_ORG_ID: test-org
-      LANGFUSE_INIT_ORG_NAME: Test Organization
-      LANGFUSE_INIT_USER_EMAIL: user@langfuse.com
-      LANGFUSE_INIT_USER_NAME: Langfuse User
-      LANGFUSE_INIT_USER_PASSWORD: defaultpassword
-      # Seed a project with fixed API keys so project-scoped resources
-      # (LLM connections, evaluators, evaluation rules) can be acceptance-tested
-      # without an enterprise license.
-      LANGFUSE_INIT_PROJECT_ID: test-project
-      LANGFUSE_INIT_PROJECT_NAME: Test Project
-      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-terraform-acceptance-test
-      LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-terraform-acceptance-test
+    environment: &langfuse-worker-env
       # Enable code evaluators so langfuse_evaluator type=code can be tested.
       # insecure-local supports TypeScript only and is fine for a throwaway test stack.
       LANGFUSE_CODE_EVAL_DISPATCHER: insecure-local
@@ -127,6 +108,37 @@ services:
       SALT: devsalt
       # Encryption key required by Langfuse (64 hex chars)
       ENCRYPTION_KEY: 15941deddb9502d002e114762aa6ad69ce839efb7dc47cd684feb884cad33ad8
+
+  langfuse-web:
+    image: langfuse/langfuse:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      <<: *langfuse-worker-env
+      ADMIN_API_KEY: test_admin_key
+      # Enterprise license key for admin API access (from environment)
+      LANGFUSE_EE_LICENSE_KEY: ${LANGFUSE_EE_LICENSE_KEY:-}
+      LANGFUSE_INIT_ORG_ID: test-org
+      LANGFUSE_INIT_ORG_NAME: Test Organization
+      LANGFUSE_INIT_USER_EMAIL: user@langfuse.com
+      LANGFUSE_INIT_USER_NAME: Langfuse User
+      LANGFUSE_INIT_USER_PASSWORD: defaultpassword
+      # Seed a project with fixed API keys so project-scoped resources
+      # (LLM connections, evaluators, evaluation rules) can be acceptance-tested
+      # without an enterprise license.
+      LANGFUSE_INIT_PROJECT_ID: test-project
+      LANGFUSE_INIT_PROJECT_NAME: Test Project
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-terraform-acceptance-test
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-terraform-acceptance-test
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3000/api/health" ]
       interval: 5s
