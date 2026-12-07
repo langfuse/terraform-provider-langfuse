@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Typed `filter` conditions, `sampling`, `enabled`, and `evaluator_assignments` with optional per-rule variable mapping overrides
 - Acceptance test coverage for both resources; the docker compose test stack now seeds a project with fixed API keys so project-scoped resources can be tested without an enterprise license
 
+### Fixed
+- **Resource: `langfuse_organization`** no longer drops the organization from state when the delete fails because it still has projects
+  - Retries for up to 5 minutes while deleted projects are still being purged, and fails immediately if active projects remain
+  - Treats a 404 on delete as already deleted
+  - The docker compose test stack now runs `langfuse-worker`, which purges deleted projects
+
 ## [0.1.0] - 2025-08-26
 
 ### Added

@@ -242,8 +242,8 @@ func (r *organizationResource) Delete(ctx context.Context, req resource.DeleteRe
 	deadline := time.Now().Add(r.deleteTimeout)
 	for {
 		err := r.AdminClient.DeleteOrganization(ctx, data.ID.ValueString())
-		if err == nil {
-			// Deletion succeeded; the framework removes the resource from state.
+		if err == nil || langfuse.IsNotFound(err) {
+			// Deleted, or already gone; the framework removes the resource from state.
 			return
 		}
 

@@ -378,6 +378,23 @@ func TestOrganizationResourceDeleteRetriesWhileProjectsClear(t *testing.T) {
 		}
 	})
 
+	t.Run("treats an already deleted organization as deleted", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		r, adminClient, req, resourceSchema := setup(t, 5*time.Second)
+		adminClient.EXPECT().DeleteOrganization(ctx, "org-123").
+			Return(&langfuse.APIError{StatusCode: 404, Body: `{"error":"Organization not found"}`}).Times(1)
+
+		var deleteResp resource.DeleteResponse
+		deleteResp.State.Schema = resourceSchema
+		r.Delete(ctx, req, &deleteResp)
+
+		if deleteResp.Diagnostics.HasError() {
+			t.Fatalf("expected Delete to succeed for an organization that no longer exists, got: %v", deleteResp.Diagnostics)
+		}
+	})
+
 	t.Run("errors instead of orphaning when projects never clear", func(t *testing.T) {
 		t.Parallel()
 
