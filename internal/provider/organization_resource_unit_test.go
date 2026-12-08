@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 
@@ -285,6 +287,127 @@ func TestOrganizationResourceCRUD(t *testing.T) {
 			if actualValue, exists := actualMetadata[key]; !exists || actualValue != expectedValue {
 				t.Fatalf("unexpected metadata for key %q. got %q, want %q", key, actualValue, expectedValue)
 			}
+		}
+	})
+}
+
+func TestOrganizationResourceDeleteRetriesWhileProjectsClear(t *testing.T) {
+	t.Parallel()
+
+	// The client surfaces the API's 400 body verbatim (see internal/langfuse/utils.go).
+	pendingDeletionErr := errors.New(
+		`request failed with status code 400, response body: ` +
+			`{"error":"Cannot delete organization with existing projects",` +
+			`"message":"Deletion of your projects is still being processed, please try deleting the organization later"}`,
+	)
+	activeProjectsErr := errors.New(
+		`request failed with status code 400, response body: ` +
+			`{"error":"Cannot delete organization with existing projects",` +
+			`"message":"Please delete or transfer all projects before deleting the organization."}`,
+	)
+
+	// Each subtest builds its own resource so the delete timing lives on the
+	// instance rather than in shared package state.
+	setup := func(t *testing.T, timeout time.Duration) (*organizationResource, *mocks.MockAdminClient, resource.DeleteRequest, resschema.Schema) {
+		t.Helper()
+
+		ctrl := gomock.NewController(t)
+		t.Cleanup(ctrl.Finish)
+
+		ctx := context.Background()
+		r := NewOrganizationResource().(*organizationResource)
+		r.deleteTimeout = timeout
+		r.deletePollInterval = time.Millisecond
+		clientFactory := mocks.NewMockClientFactory(ctrl)
+
+		var configureResp resource.ConfigureResponse
+		r.Configure(ctx, resource.ConfigureRequest{ProviderData: clientFactory}, &configureResp)
+		if configureResp.Diagnostics.HasError() {
+			t.Fatalf("unexpected diagnostics from Configure: %v", configureResp.Diagnostics)
+		}
+
+		var schemaResp resource.SchemaResponse
+		r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+		resourceSchema := schemaResp.Schema
+
+		state := tfsdk.State{
+			Raw: buildObjectValue(map[string]tftypes.Value{
+				"id":       tftypes.NewValue(tftypes.String, "org-123"),
+				"name":     tftypes.NewValue(tftypes.String, "Acme Inc"),
+				"metadata": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{}),
+			}),
+			Schema: resourceSchema,
+		}
+
+		return r, clientFactory.AdminClient, resource.DeleteRequest{State: state}, resourceSchema
+	}
+
+	t.Run("retries while project deletion is pending then succeeds", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		r, adminClient, req, resourceSchema := setup(t, 5*time.Second)
+		gomock.InOrder(
+			adminClient.EXPECT().DeleteOrganization(ctx, "org-123").Return(pendingDeletionErr),
+			adminClient.EXPECT().DeleteOrganization(ctx, "org-123").Return(pendingDeletionErr),
+			adminClient.EXPECT().DeleteOrganization(ctx, "org-123").Return(nil),
+		)
+
+		var deleteResp resource.DeleteResponse
+		deleteResp.State.Schema = resourceSchema
+		r.Delete(ctx, req, &deleteResp)
+
+		if deleteResp.Diagnostics.HasError() {
+			t.Fatalf("expected Delete to succeed once projects cleared, got: %v", deleteResp.Diagnostics)
+		}
+	})
+
+	t.Run("errors without retrying when projects are still active", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		r, adminClient, req, resourceSchema := setup(t, 5*time.Second)
+		adminClient.EXPECT().DeleteOrganization(ctx, "org-123").Return(activeProjectsErr).Times(1)
+
+		var deleteResp resource.DeleteResponse
+		deleteResp.State.Schema = resourceSchema
+		r.Delete(ctx, req, &deleteResp)
+
+		if !deleteResp.Diagnostics.HasError() {
+			t.Fatalf("expected Delete to error when projects are not scheduled for deletion, got no error diagnostics")
+		}
+	})
+
+	t.Run("treats an already deleted organization as deleted", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		r, adminClient, req, resourceSchema := setup(t, 5*time.Second)
+		adminClient.EXPECT().DeleteOrganization(ctx, "org-123").
+			Return(&langfuse.APIError{StatusCode: 404, Body: `{"error":"Organization not found"}`}).Times(1)
+
+		var deleteResp resource.DeleteResponse
+		deleteResp.State.Schema = resourceSchema
+		r.Delete(ctx, req, &deleteResp)
+
+		if deleteResp.Diagnostics.HasError() {
+			t.Fatalf("expected Delete to succeed for an organization that no longer exists, got: %v", deleteResp.Diagnostics)
+		}
+	})
+
+	t.Run("errors instead of orphaning when projects never clear", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		r, adminClient, req, resourceSchema := setup(t, time.Nanosecond) // force a timeout after the first attempt
+		adminClient.EXPECT().DeleteOrganization(ctx, "org-123").Return(pendingDeletionErr)
+
+		var deleteResp resource.DeleteResponse
+		deleteResp.State.Schema = resourceSchema
+		r.Delete(ctx, req, &deleteResp)
+
+		if !deleteResp.Diagnostics.HasError() {
+			t.Fatalf("expected Delete to error on timeout so the org stays in state, got no error diagnostics")
 		}
 	})
 }
