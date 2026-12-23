@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -12,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/langfuse/terraform-provider-langfuse/internal/langfuse"
 )
 
@@ -21,8 +24,11 @@ var _ resource.ResourceWithImportState = &organizationResource{}
 // Langfuse deletes an organization's projects asynchronously, so an organization
 // delete issued right after its projects are removed can transiently fail until
 // that background cleanup completes. Delete polls with these defaults.
+//
+// How long the cleanup takes depends on the Langfuse instance, so the timeout can
+// be overridden in the resource's timeouts block.
 const (
-	defaultOrganizationDeleteTimeout      = 5 * time.Minute
+	defaultOrganizationDeleteTimeout      = 30 * time.Minute
 	defaultOrganizationDeletePollInterval = 5 * time.Second
 )
 
@@ -42,9 +48,29 @@ func NewOrganizationResource() resource.Resource {
 }
 
 type organizationResourceModel struct {
-	ID       types.String `tfsdk:"id"`
-	Name     types.String `tfsdk:"name"`
-	Metadata types.Map    `tfsdk:"metadata"`
+	ID       types.String   `tfsdk:"id"`
+	Name     types.String   `tfsdk:"name"`
+	Metadata types.Map      `tfsdk:"metadata"`
+	Timeouts timeouts.Value `tfsdk:"timeouts"`
+}
+
+// organizationTimeoutsOpts declares which operations take a configurable timeout.
+// Only delete waits on anything: the other operations are single API calls.
+func organizationTimeoutsOpts() timeouts.Opts {
+	return timeouts.Opts{
+		Delete: true,
+		DeleteDescription: "How long to wait for Langfuse to finish purging the organization's deleted projects " +
+			"so the organization can be removed, as a duration string such as \"45m\" or \"2h\". " +
+			"Defaults to 30 minutes.",
+	}
+}
+
+// nullOrganizationTimeouts is the timeouts value of an organization that has no
+// timeouts block, for example one that was just imported.
+func nullOrganizationTimeouts() timeouts.Value {
+	return timeouts.Value{
+		Object: types.ObjectNull(map[string]attr.Type{"delete": types.StringType}),
+	}
 }
 
 type organizationResource struct {
@@ -85,6 +111,9 @@ func (r *organizationResource) Schema(ctx context.Context, req resource.SchemaRe
 				ElementType: types.StringType,
 				Description: "Metadata for the organization as key-value pairs.",
 			},
+		},
+		Blocks: map[string]schema.Block{
+			"timeouts": timeouts.Block(ctx, organizationTimeoutsOpts()),
 		},
 	}
 }
@@ -130,6 +159,7 @@ func (r *organizationResource) Create(ctx context.Context, req resource.CreateRe
 		ID:       types.StringValue(org.ID),
 		Name:     types.StringValue(org.Name),
 		Metadata: metadataMap,
+		Timeouts: data.Timeouts,
 	})...)
 }
 
@@ -168,6 +198,7 @@ func (r *organizationResource) Read(ctx context.Context, req resource.ReadReques
 		ID:       types.StringValue(org.ID),
 		Name:     types.StringValue(org.Name),
 		Metadata: metadataMap,
+		Timeouts: data.Timeouts,
 	})...)
 }
 
@@ -223,6 +254,7 @@ func (r *organizationResource) Update(ctx context.Context, req resource.UpdateRe
 		ID:       types.StringValue(org.ID),
 		Name:     types.StringValue(org.Name),
 		Metadata: metadataMap,
+		Timeouts: data.Timeouts,
 	})...)
 }
 
@@ -239,9 +271,21 @@ func (r *organizationResource) Delete(ctx context.Context, req resource.DeleteRe
 	// until it succeeds instead of swallowing the error and dropping the resource from
 	// state, which would leave the organization orphaned in a persistent
 	// (non-ephemeral) Langfuse instance.
-	deadline := time.Now().Add(r.deleteTimeout)
+	//
+	// The wait is bounded by the delete timeout from the resource's timeouts block,
+	// falling back to the resource default when the block is absent.
+	deleteTimeout, diags := data.Timeouts.Delete(ctx, r.deleteTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	orgID := data.ID.ValueString()
+	started := time.Now()
+	deadline := started.Add(deleteTimeout)
+	waiting := false
 	for {
-		err := r.AdminClient.DeleteOrganization(ctx, data.ID.ValueString())
+		err := r.AdminClient.DeleteOrganization(ctx, orgID)
 		if err == nil || langfuse.IsNotFound(err) {
 			// Deleted, or already gone; the framework removes the resource from state.
 			return
@@ -256,10 +300,25 @@ func (r *organizationResource) Delete(ctx context.Context, req resource.DeleteRe
 		if time.Now().After(deadline) {
 			resp.Diagnostics.AddError(
 				"Error deleting organization",
-				"timed out after "+r.deleteTimeout.String()+" waiting for the organization's "+
-					"projects to finish deleting so the organization could be removed. Last error: "+err.Error(),
+				"timed out after "+deleteTimeout.String()+" waiting for the organization's "+
+					"projects to finish deleting so the organization could be removed. "+
+					"The organization is still in state, so applying again retries the delete. "+
+					"To wait longer, set delete in the resource's timeouts block. Last error: "+err.Error(),
 			)
 			return
+		}
+
+		if !waiting {
+			waiting = true
+			tflog.Info(ctx, "Waiting for Langfuse to purge the organization's deleted projects", map[string]any{
+				"id":      orgID,
+				"timeout": deleteTimeout.String(),
+			})
+		} else {
+			tflog.Debug(ctx, "Organization's deleted projects are still being purged", map[string]any{
+				"id":      orgID,
+				"elapsed": time.Since(started).Round(time.Second).String(),
+			})
 		}
 
 		select {
@@ -301,6 +360,7 @@ func (r *organizationResource) ImportState(ctx context.Context, req resource.Imp
 		ID:       types.StringValue(org.ID),
 		Name:     types.StringValue(org.Name),
 		Metadata: metadataMap,
+		Timeouts: nullOrganizationTimeouts(),
 	})...)
 
 	// Set the ID attribute explicitly (this is a best practice for import)

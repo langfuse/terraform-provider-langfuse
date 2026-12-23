@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -412,13 +413,242 @@ func TestOrganizationResourceDeleteRetriesWhileProjectsClear(t *testing.T) {
 	})
 }
 
+func TestOrganizationResourceSchemaTimeouts(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	r := NewOrganizationResource().(*organizationResource)
+
+	var schemaResp resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+
+	blockRaw, ok := schemaResp.Schema.Blocks["timeouts"]
+	if !ok {
+		t.Fatalf("schema is missing the 'timeouts' block")
+	}
+	block, ok := blockRaw.(resschema.SingleNestedBlock)
+	if !ok {
+		t.Fatalf("'timeouts' is not a single nested block, got %T", blockRaw)
+	}
+
+	// Only delete waits on anything, so it is the only configurable timeout.
+	if len(block.Attributes) != 1 {
+		t.Fatalf("'timeouts' must expose exactly one attribute, got %d", len(block.Attributes))
+	}
+	deleteAttr, ok := block.Attributes["delete"].(resschema.StringAttribute)
+	if !ok {
+		t.Fatalf("'timeouts.delete' is missing or not a string attribute")
+	}
+	if !deleteAttr.Optional {
+		t.Fatalf("'timeouts.delete' must be Optional=true")
+	}
+}
+
+func TestOrganizationResourceDeleteTimeout(t *testing.T) {
+	t.Parallel()
+
+	pendingDeletionErr := errors.New(
+		`request failed with status code 400, response body: ` +
+			`{"error":"Cannot delete organization with existing projects",` +
+			`"message":"Deletion of your projects is still being processed, please try deleting the organization later"}`,
+	)
+
+	// setup builds a resource whose built-in default is resourceDefault and a
+	// state whose timeouts block sets delete to configured ("" for no block).
+	setup := func(t *testing.T, resourceDefault time.Duration, configured string) (*organizationResource, *mocks.MockAdminClient, resource.DeleteRequest, resschema.Schema) {
+		t.Helper()
+
+		ctrl := gomock.NewController(t)
+		t.Cleanup(ctrl.Finish)
+
+		ctx := context.Background()
+		r := NewOrganizationResource().(*organizationResource)
+		r.deleteTimeout = resourceDefault
+		r.deletePollInterval = time.Millisecond
+		clientFactory := mocks.NewMockClientFactory(ctrl)
+
+		var configureResp resource.ConfigureResponse
+		r.Configure(ctx, resource.ConfigureRequest{ProviderData: clientFactory}, &configureResp)
+		if configureResp.Diagnostics.HasError() {
+			t.Fatalf("unexpected diagnostics from Configure: %v", configureResp.Diagnostics)
+		}
+
+		var schemaResp resource.SchemaResponse
+		r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+		resourceSchema := schemaResp.Schema
+
+		state := tfsdk.State{
+			Raw: buildObjectValue(map[string]tftypes.Value{
+				"id":       tftypes.NewValue(tftypes.String, "org-123"),
+				"name":     tftypes.NewValue(tftypes.String, "Acme Inc"),
+				"metadata": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{}),
+				"timeouts": organizationTimeoutsValue(configured),
+			}),
+			Schema: resourceSchema,
+		}
+
+		return r, clientFactory.AdminClient, resource.DeleteRequest{State: state}, resourceSchema
+	}
+
+	t.Run("default is long enough for a few projects on a default server", func(t *testing.T) {
+		t.Parallel()
+
+		r := NewOrganizationResource().(*organizationResource)
+		if r.deleteTimeout != 30*time.Minute {
+			t.Fatalf("unexpected default delete timeout. got %s, want 30m0s", r.deleteTimeout)
+		}
+	})
+
+	t.Run("configured timeout extends the wait beyond the default", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		// The default would time out after the first attempt; the block must win.
+		r, adminClient, req, resourceSchema := setup(t, time.Nanosecond, "5s")
+		gomock.InOrder(
+			adminClient.EXPECT().DeleteOrganization(ctx, "org-123").Return(pendingDeletionErr),
+			adminClient.EXPECT().DeleteOrganization(ctx, "org-123").Return(pendingDeletionErr),
+			adminClient.EXPECT().DeleteOrganization(ctx, "org-123").Return(nil),
+		)
+
+		var deleteResp resource.DeleteResponse
+		deleteResp.State.Schema = resourceSchema
+		r.Delete(ctx, req, &deleteResp)
+
+		if deleteResp.Diagnostics.HasError() {
+			t.Fatalf("expected the configured timeout to allow retries, got: %v", deleteResp.Diagnostics)
+		}
+	})
+
+	t.Run("configured timeout shortens the wait below the default", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		// The default would keep retrying; the block must cut the wait short.
+		r, adminClient, req, resourceSchema := setup(t, time.Hour, "1ns")
+		adminClient.EXPECT().DeleteOrganization(ctx, "org-123").Return(pendingDeletionErr).Times(1)
+
+		var deleteResp resource.DeleteResponse
+		deleteResp.State.Schema = resourceSchema
+		r.Delete(ctx, req, &deleteResp)
+
+		if !deleteResp.Diagnostics.HasError() {
+			t.Fatalf("expected Delete to time out with the configured timeout, got no error diagnostics")
+		}
+		detail := deleteResp.Diagnostics.Errors()[0].Detail()
+		if !strings.Contains(detail, "timed out after 1ns") {
+			t.Fatalf("timeout error must report the configured timeout, got: %s", detail)
+		}
+		if !strings.Contains(detail, "timeouts block") {
+			t.Fatalf("timeout error must point at the timeouts block, got: %s", detail)
+		}
+	})
+
+	t.Run("unparseable timeout fails before calling the API", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		r, _, req, resourceSchema := setup(t, time.Hour, "soon")
+		// No DeleteOrganization expectation: gomock fails the test on any call.
+
+		var deleteResp resource.DeleteResponse
+		deleteResp.State.Schema = resourceSchema
+		r.Delete(ctx, req, &deleteResp)
+
+		if !deleteResp.Diagnostics.HasError() {
+			t.Fatalf("expected Delete to reject an unparseable timeout, got no error diagnostics")
+		}
+	})
+}
+
+func TestOrganizationResourceTimeoutsPersistInState(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	r := NewOrganizationResource().(*organizationResource)
+	clientFactory := mocks.NewMockClientFactory(ctrl)
+
+	var configureResp resource.ConfigureResponse
+	r.Configure(ctx, resource.ConfigureRequest{ProviderData: clientFactory}, &configureResp)
+
+	var schemaResp resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+	resourceSchema := schemaResp.Schema
+
+	org := &langfuse.Organization{ID: "org-123", Name: "Acme Inc"}
+	clientFactory.AdminClient.EXPECT().
+		CreateOrganization(ctx, &langfuse.CreateOrganizationRequest{Name: "Acme Inc", Metadata: map[string]string{}}).
+		Return(org, nil)
+	clientFactory.AdminClient.EXPECT().GetOrganization(ctx, "org-123").Return(org, nil)
+
+	var createResp resource.CreateResponse
+	createResp.State.Schema = resourceSchema
+	r.Create(ctx, resource.CreateRequest{Config: tfsdk.Config{
+		Raw: buildObjectValue(map[string]tftypes.Value{
+			"id":       tftypes.NewValue(tftypes.String, nil),
+			"name":     tftypes.NewValue(tftypes.String, "Acme Inc"),
+			"metadata": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil),
+			"timeouts": organizationTimeoutsValue("45m"),
+		}),
+		Schema: resourceSchema,
+	}}, &createResp)
+	if createResp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics from Create: %v", createResp.Diagnostics)
+	}
+
+	// Read must keep the block: dropping it would show a diff on every plan.
+	var readResp resource.ReadResponse
+	readResp.State.Schema = resourceSchema
+	r.Read(ctx, resource.ReadRequest{State: createResp.State}, &readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics from Read: %v", readResp.Diagnostics)
+	}
+
+	var model organizationResourceModel
+	if diags := readResp.State.Get(ctx, &model); diags.HasError() {
+		t.Fatalf("unexpected diagnostics reading state: %v", diags)
+	}
+	got, diags := model.Timeouts.Delete(ctx, time.Second)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics resolving delete timeout: %v", diags)
+	}
+	if got != 45*time.Minute {
+		t.Fatalf("unexpected delete timeout in state. got %s, want 45m0s", got)
+	}
+}
+
+// organizationTimeoutsTFType is the wire type of the resource's timeouts block.
+var organizationTimeoutsTFType = tftypes.Object{
+	AttributeTypes: map[string]tftypes.Type{"delete": tftypes.String},
+}
+
+// organizationTimeoutsValue builds a timeouts block value. An empty delete means
+// the block is absent from the configuration.
+func organizationTimeoutsValue(deleteTimeout string) tftypes.Value {
+	if deleteTimeout == "" {
+		return tftypes.NewValue(organizationTimeoutsTFType, nil)
+	}
+	return tftypes.NewValue(organizationTimeoutsTFType, map[string]tftypes.Value{
+		"delete": tftypes.NewValue(tftypes.String, deleteTimeout),
+	})
+}
+
+// buildObjectValue builds an organization resource value. Callers that do not
+// set "timeouts" get an absent timeouts block.
 func buildObjectValue(values map[string]tftypes.Value) tftypes.Value {
+	if _, ok := values["timeouts"]; !ok {
+		values["timeouts"] = organizationTimeoutsValue("")
+	}
 	return tftypes.NewValue(
 		tftypes.Object{
 			AttributeTypes: map[string]tftypes.Type{
 				"id":       tftypes.String,
 				"name":     tftypes.String,
 				"metadata": tftypes.Map{ElementType: tftypes.String},
+				"timeouts": organizationTimeoutsTFType,
 			},
 			OptionalAttributes: map[string]struct{}{"id": {}, "metadata": {}},
 		},
