@@ -19,7 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Acceptance test coverage for both resources; the docker compose test stack now seeds a project with fixed API keys so project-scoped resources can be tested without an enterprise license
 - **Resource: `langfuse_organization`** accepts a `timeouts` block with a `delete` duration
   - Sets how long the delete waits for Langfuse to purge the organization's deleted projects, for example `timeouts { delete = "2h" }`
-  - With default worker settings Langfuse purges one project every 10 minutes, so allow about 10 minutes per project
 
 ### Changed
 - **Resource: `langfuse_organization`** default delete timeout raised from 5 minutes to 30 minutes

@@ -20,8 +20,7 @@ resource "langfuse_organization" "example" {
     environment = "production"
   }
 
-  # Deleting an organization waits until Langfuse has purged its deleted
-  # projects. With default worker settings that is about 10 minutes per project.
+  # Deleting an organization waits until Langfuse has purged its deleted projects.
   timeouts {
     delete = "2h"
   }
@@ -49,4 +48,4 @@ resource "langfuse_organization" "example" {
 
 Optional:
 
-- `delete` (String) How long to wait for Langfuse to finish purging the organization's deleted projects so the organization can be removed, as a duration string such as "45m" or "2h". Defaults to 30 minutes. With default worker settings Langfuse purges one project every 10 minutes, so allow about 10 minutes per project.
+- `delete` (String) How long to wait for Langfuse to finish purging the organization's deleted projects so the organization can be removed, as a duration string such as "45m" or "2h". Defaults to 30 minutes.

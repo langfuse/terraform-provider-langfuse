@@ -25,9 +25,8 @@ var _ resource.ResourceWithImportState = &organizationResource{}
 // delete issued right after its projects are removed can transiently fail until
 // that background cleanup completes. Delete polls with these defaults.
 //
-// With default worker settings Langfuse purges one project every 10 minutes
-// instance-wide, so the default covers an organization with a few projects.
-// Larger organizations set the delete timeout in the resource's timeouts block.
+// How long the cleanup takes depends on the Langfuse instance, so the timeout can
+// be overridden in the resource's timeouts block.
 const (
 	defaultOrganizationDeleteTimeout      = 30 * time.Minute
 	defaultOrganizationDeletePollInterval = 5 * time.Second
@@ -62,8 +61,7 @@ func organizationTimeoutsOpts() timeouts.Opts {
 		Delete: true,
 		DeleteDescription: "How long to wait for Langfuse to finish purging the organization's deleted projects " +
 			"so the organization can be removed, as a duration string such as \"45m\" or \"2h\". " +
-			"Defaults to 30 minutes. With default worker settings " +
-			"Langfuse purges one project every 10 minutes, so allow about 10 minutes per project.",
+			"Defaults to 30 minutes.",
 	}
 }
 

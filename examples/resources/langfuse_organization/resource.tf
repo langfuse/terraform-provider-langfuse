@@ -5,8 +5,7 @@ resource "langfuse_organization" "example" {
     environment = "production"
   }
 
-  # Deleting an organization waits until Langfuse has purged its deleted
-  # projects. With default worker settings that is about 10 minutes per project.
+  # Deleting an organization waits until Langfuse has purged its deleted projects.
   timeouts {
     delete = "2h"
   }
